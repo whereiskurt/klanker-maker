@@ -115,3 +115,48 @@ func TestFetchFile_SendsTokenAndReturnsBody(t *testing.T) {
 		t.Fatal(b, err)
 	}
 }
+
+func TestResolve_RejectsHostileAndIncompleteSiblings(t *testing.T) {
+	cases := map[string]string{
+		"traversal": `{"rfilename":"../../x.safetensors","size":1,"blobId":"a"}`,
+		"abs":       `{"rfilename":"/etc/passwd.json","size":1,"blobId":"a"}`,
+		"nested":    `{"rfilename":"a/../../b.json","size":1,"blobId":"a"}`,
+		"backslash": `{"rfilename":"C:\\x.json","size":1,"blobId":"a"}`,
+		"empty":     `{"rfilename":"","size":1,"blobId":"a"}`,
+		"noblob":    `{"rfilename":"config.json","size":1}`,
+		"nosha":     `{"rfilename":"w.safetensors","size":1,"blobId":"a","lfs":{"size":1}}`,
+	}
+	for name, sib := range cases {
+		s := server(t, []byte(`{"sha":"abc","siblings":[{"rfilename":"ok.safetensors","size":1,"blobId":"a","lfs":{"sha256":"`+strings.Repeat("a", 64)+`","size":1}},`+sib+`]}`))
+		_, err := (&Client{BaseURL: s.URL}).Resolve(context.Background(), "a/b", "main")
+		s.Close()
+		if err == nil {
+			t.Errorf("%s: want error", name)
+		}
+	}
+}
+
+func TestResolve_GatedMetadataGivesGuidance(t *testing.T) {
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Error(w, "gated", 401) }))
+	defer s.Close()
+	_, err := (&Client{BaseURL: s.URL}).Resolve(context.Background(), "m/g", "main")
+	if err == nil || !strings.Contains(err.Error(), "set HF_TOKEN or pass --sops-file") || !strings.Contains(err.Error(), "https://huggingface.co/m/g") {
+		t.Fatal(err)
+	}
+}
+
+func TestFetchFile_EscapesSegmentsAndRejectsTraversal(t *testing.T) {
+	var got string
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.URL.EscapedPath(); w.Write([]byte("x")) }))
+	defer s.Close()
+	c := &Client{BaseURL: s.URL}
+	if _, err := c.FetchFile(context.Background(), "a/b", "abc", "sub dir/a#b.json"); err != nil {
+		t.Fatal(err)
+	}
+	if got != "/a/b/resolve/abc/sub%20dir/a%23b.json" {
+		t.Fatal(got)
+	}
+	if _, err := c.FetchFile(context.Background(), "a/b", "abc", "../x.json"); err == nil {
+		t.Fatal("want traversal error")
+	}
+}

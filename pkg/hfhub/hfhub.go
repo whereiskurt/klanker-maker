@@ -115,6 +115,9 @@ func (c *Client) Resolve(ctx context.Context, repo, revision string) (Snapshot, 
 		return Snapshot{}, fmt.Errorf("hfhub: resolve %s: %w", repo, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return Snapshot{}, gatedErr(repo, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return Snapshot{}, fmt.Errorf("hfhub: resolve %s@%s: HTTP %d: %s", repo, revision, resp.StatusCode, strings.TrimSpace(string(b)))
@@ -135,17 +138,26 @@ func (c *Client) Resolve(ctx context.Context, repo, revision string) (Snapshot, 
 	}
 	hasST := false
 	for _, s := range r.Siblings {
+		if err := validPath(s.Rfilename); err != nil {
+			return Snapshot{}, fmt.Errorf("hfhub: %s@%s: hostile or malformed file name %q: %w", repo, revision, s.Rfilename, err)
+		}
 		if !Include(s.Rfilename) {
 			continue
 		}
 		f := File{Path: s.Rfilename, Size: s.Size}
 		if s.LFS != nil {
 			f.LFS, f.SHA256 = true, s.LFS.SHA256
+			if f.SHA256 == "" {
+				return Snapshot{}, fmt.Errorf("hfhub: %s@%s: LFS file %q has no sha256", repo, revision, f.Path)
+			}
 			if s.LFS.Size > 0 {
 				f.Size = s.LFS.Size
 			}
 		} else {
 			f.GitSHA1 = s.BlobID
+			if f.GitSHA1 == "" {
+				return Snapshot{}, fmt.Errorf("hfhub: %s@%s: file %q has no blobId", repo, revision, f.Path)
+			}
 		}
 		if strings.HasSuffix(f.Path, ".safetensors") {
 			hasST = true
@@ -160,7 +172,14 @@ func (c *Client) Resolve(ctx context.Context, repo, revision string) (Snapshot, 
 
 // FetchFile downloads one file at a pinned commit (intended for small files).
 func (c *Client) FetchFile(ctx context.Context, repo, commit, p string) ([]byte, error) {
-	u := fmt.Sprintf("%s/%s/resolve/%s/%s", c.base(), repo, url.PathEscape(commit), p)
+	if err := validPath(p); err != nil {
+		return nil, fmt.Errorf("hfhub: fetch %s: bad path %q: %w", repo, p, err)
+	}
+	segs := strings.Split(p, "/")
+	for i, sg := range segs {
+		segs[i] = url.PathEscape(sg)
+	}
+	u := fmt.Sprintf("%s/%s/resolve/%s/%s", c.base(), repo, url.PathEscape(commit), strings.Join(segs, "/"))
 	resp, err := c.do(ctx, u)
 	if err != nil {
 		return nil, fmt.Errorf("hfhub: fetch %s/%s: %w", repo, p, err)
@@ -170,8 +189,25 @@ func (c *Client) FetchFile(ctx context.Context, repo, commit, p string) ([]byte,
 	case http.StatusOK:
 		return io.ReadAll(resp.Body)
 	case http.StatusUnauthorized, http.StatusForbidden:
-		return nil, fmt.Errorf("hfhub: %s is gated or private (HTTP %d); accept its terms at https://huggingface.co/%s, then set HF_TOKEN or pass --sops-file", repo, resp.StatusCode, repo)
+		return nil, gatedErr(repo, resp.StatusCode)
 	default:
 		return nil, fmt.Errorf("hfhub: fetch %s/%s: HTTP %d", repo, p, resp.StatusCode)
 	}
+}
+
+func gatedErr(repo string, code int) error {
+	return fmt.Errorf("hfhub: %s is gated or private (HTTP %d); accept its terms at https://huggingface.co/%s, then set HF_TOKEN or pass --sops-file", repo, code, repo)
+}
+
+// validPath rejects names that could escape a local directory or S3 prefix.
+func validPath(p string) error {
+	if p == "" || strings.HasPrefix(p, "/") || strings.ContainsAny(p, "\\\x00") || path.Clean(p) != p {
+		return fmt.Errorf("not a clean relative path")
+	}
+	for _, sg := range strings.Split(p, "/") {
+		if sg == ".." || sg == "." || sg == "" {
+			return fmt.Errorf("illegal path segment")
+		}
+	}
+	return nil
 }
