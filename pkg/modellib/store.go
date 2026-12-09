@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 
@@ -68,6 +69,22 @@ func (s *Store) manifestKey(slug, commit string) string {
 	return s.ModelKey(slug, commit, kmaws.ModelLibraryManifestFile)
 }
 
+// copySource is "bucket/key" with each key segment URL-encoded, as S3 requires.
+func copySource(bucket, key string) string {
+	segs := strings.Split(key, "/")
+	for i, g := range segs {
+		segs[i] = url.PathEscape(g)
+	}
+	return bucket + "/" + strings.Join(segs, "/")
+}
+
+func etagPtr(e string) *string {
+	if e == "" {
+		return nil
+	}
+	return aws.String(e)
+}
+
 func isNotFound(err error) bool {
 	var nf *types.NotFound
 	var nk *types.NoSuchKey
@@ -84,13 +101,24 @@ func isNotFound(err error) bool {
 	return false
 }
 
-// VerifyIncoming checks every file of snap staged under incoming/<slug>/<commit>/.
-// Absent objects are returned in missing (not an error). LFS files up to
-// SinglePartLimit are compared by S3's stored full-object SHA-256; larger ones
-// by size only (their composite checksum is never compared). Non-LFS files are
-// checked by size.
+// VerifyIncoming checks every LFS file of snap staged under
+// incoming/<slug>/<commit>/. Absent objects are returned in missing (not an
+// error). Files up to SinglePartLimit are compared by S3's stored full-object
+// SHA-256 (a composite "xxxx-N" value never matches); larger ones by size only.
+// Non-LFS files are written final by the laptop (PutSmallFile) and skipped.
 func (s *Store) VerifyIncoming(ctx context.Context, slug string, snap hfhub.Snapshot) (missing []string, err error) {
+	missing, _, err = s.verify(ctx, slug, snap)
+	return missing, err
+}
+
+// verify is VerifyIncoming that also returns each verified object's ETag, so
+// the copy can be bound to exactly the bytes that were verified.
+func (s *Store) verify(ctx context.Context, slug string, snap hfhub.Snapshot) (missing []string, etags map[string]string, err error) {
+	etags = map[string]string{}
 	for _, f := range snap.Files {
+		if !f.LFS {
+			continue
+		}
 		key := s.IncomingKey(slug, snap.Commit, f.Path)
 		out, herr := s.S3.HeadObject(ctx, &s3.HeadObjectInput{
 			Bucket: aws.String(s.Bucket), Key: aws.String(key), ChecksumMode: types.ChecksumModeEnabled,
@@ -100,31 +128,31 @@ func (s *Store) VerifyIncoming(ctx context.Context, slug string, snap hfhub.Snap
 				missing = append(missing, f.Path)
 				continue
 			}
-			return missing, fmt.Errorf("head %s: %w", key, herr)
+			return missing, nil, fmt.Errorf("head %s: %w", key, herr)
 		}
-		if f.LFS && f.Size <= SinglePartLimit {
+		if f.Size <= SinglePartLimit {
 			want, derr := hex.DecodeString(f.SHA256)
 			if derr != nil {
-				return missing, fmt.Errorf("%s: bad sha256 from Hugging Face: %w", f.Path, derr)
+				return missing, nil, fmt.Errorf("%s: bad sha256: %w", f.Path, derr)
 			}
 			got := aws.ToString(out.ChecksumSHA256)
 			if got != base64.StdEncoding.EncodeToString(want) {
-				return missing, fmt.Errorf("%s: checksum mismatch (S3 has %q, Hugging Face sha256 %s)", f.Path, got, f.SHA256)
+				return missing, nil, fmt.Errorf("%s: checksum mismatch (S3 has %q, expected sha256 %s)", f.Path, got, f.SHA256)
 			}
-			continue
+		} else if got := aws.ToInt64(out.ContentLength); got != f.Size {
+			return missing, nil, fmt.Errorf("%s: size mismatch (S3 has %d, expected %d)", f.Path, got, f.Size)
 		}
-		if got := aws.ToInt64(out.ContentLength); got != f.Size {
-			return missing, fmt.Errorf("%s: size mismatch (S3 has %d, expected %d)", f.Path, got, f.Size)
-		}
+		etags[f.Path] = aws.ToString(out.ETag)
 	}
-	return missing, nil
+	return missing, etags, nil
 }
 
-// PutSmallFile stages a small file (written by the laptop) under incoming/,
-// with a SHA-256 checksum computed by the SDK.
+// PutSmallFile writes a small non-LFS file (hashed by the laptop) straight to
+// its final models/<slug>/<commit>/<path> key, never the box-writable incoming/
+// prefix, so the box cannot swap it before promotion.
 func (s *Store) PutSmallFile(ctx context.Context, slug, commit, path string, body []byte) error {
 	_, err := s.S3.PutObject(ctx, &s3.PutObjectInput{
-		Bucket: aws.String(s.Bucket), Key: aws.String(s.IncomingKey(slug, commit, path)),
+		Bucket: aws.String(s.Bucket), Key: aws.String(s.ModelKey(slug, commit, path)),
 		Body: bytes.NewReader(body), ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
 	})
 	if err != nil {
@@ -153,15 +181,28 @@ func (s *Store) getText(ctx context.Context, key string) ([]byte, error) {
 // manifest, sets `current` (when setCurrent, or when the model has none), and
 // only then deletes the incoming/ objects. Any failure leaves incoming/ intact.
 func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent bool) (wroteCurrent bool, err error) {
+	snap := hfhub.Snapshot{Repo: m.Repo, Commit: m.Commit}
 	for _, f := range m.Files {
+		if f.Verify != VerifyLaptop { // laptop files are already final in models/
+			snap.Files = append(snap.Files, hfhub.File{Path: f.Path, Size: f.Size, LFS: true, SHA256: f.SHA256})
+		}
+	}
+	missing, etags, err := s.verify(ctx, slug, snap)
+	if err != nil {
+		return false, fmt.Errorf("verify before promote: %w", err)
+	}
+	if len(missing) > 0 {
+		return false, fmt.Errorf("verify before promote: not uploaded: %s", strings.Join(missing, ", "))
+	}
+	for _, f := range snap.Files {
+		src, dst := s.IncomingKey(slug, m.Commit, f.Path), s.ModelKey(slug, m.Commit, f.Path)
 		var err error
 		if f.Size > SinglePartLimit {
-			err = s.multipartCopy(ctx, s.IncomingKey(slug, m.Commit, f.Path), s.ModelKey(slug, m.Commit, f.Path), f.Size)
+			err = s.multipartCopy(ctx, src, dst, f.Size, etags[f.Path])
 		} else {
 			_, err = s.S3.CopyObject(ctx, &s3.CopyObjectInput{
-				Bucket:     aws.String(s.Bucket),
-				Key:        aws.String(s.ModelKey(slug, m.Commit, f.Path)),
-				CopySource: aws.String(s.Bucket + "/" + s.IncomingKey(slug, m.Commit, f.Path)),
+				Bucket: aws.String(s.Bucket), Key: aws.String(dst),
+				CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etagPtr(etags[f.Path]),
 			})
 		}
 		if err != nil {
@@ -188,7 +229,7 @@ func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent
 		}
 		wroteCurrent = true
 	}
-	for _, f := range m.Files {
+	for _, f := range snap.Files {
 		if _, err := s.S3.DeleteObject(ctx, &s3.DeleteObjectInput{
 			Bucket: aws.String(s.Bucket), Key: aws.String(s.IncomingKey(slug, m.Commit, f.Path)),
 		}); err != nil {
@@ -317,7 +358,7 @@ func (s *Store) Remove(ctx context.Context, slug, commit string) error {
 
 // multipartCopy copies a >5 GB object with UploadPartCopy over CopyPartSize
 // byte ranges, aborting the upload on any failure.
-func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64) error {
+func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, etag string) error {
 	cu, err := s.S3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(s.Bucket), Key: aws.String(dst),
 	})
@@ -337,12 +378,16 @@ func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64) 
 		}
 		out, err := s.S3.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
 			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
-			PartNumber: aws.Int32(n), CopySource: aws.String(s.Bucket + "/" + src),
+			PartNumber: aws.Int32(n), CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etagPtr(etag),
 			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),
 		})
 		if err != nil {
 			abort()
 			return fmt.Errorf("part %d: %w", n, err)
+		}
+		if out.CopyPartResult == nil {
+			abort()
+			return fmt.Errorf("part %d: empty copy result", n)
 		}
 		parts = append(parts, types.CompletedPart{PartNumber: aws.Int32(n), ETag: out.CopyPartResult.ETag})
 	}

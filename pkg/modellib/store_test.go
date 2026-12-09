@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"sort"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 )
 
 type obj struct {
+	etag  string
 	data  []byte
 	size  int64
 	cksum string
@@ -32,6 +34,7 @@ type fakeS3 struct {
 	copies    int
 	failCopy  int // fail the Nth copy (1-based), 0 = never
 	deletes   []string
+	overwrite bool
 	copied    []string // keys copied via plain CopyObject
 	ranges    []string
 	completes int
@@ -66,7 +69,7 @@ func (f *fakeS3) HeadObject(_ context.Context, in *s3.HeadObjectInput, _ ...func
 	if !ok {
 		return nil, &types.NotFound{}
 	}
-	return &s3.HeadObjectOutput{ContentLength: aws.Int64(o.size), ChecksumSHA256: aws.String(o.cksum)}, nil
+	return &s3.HeadObjectOutput{ETag: aws.String(o.etag), ContentLength: aws.Int64(o.size), ChecksumSHA256: aws.String(o.cksum)}, nil
 }
 func (f *fakeS3) CopyObject(_ context.Context, in *s3.CopyObjectInput, _ ...func(*s3.Options)) (*s3.CopyObjectOutput, error) {
 	f.copies++
@@ -74,10 +77,16 @@ func (f *fakeS3) CopyObject(_ context.Context, in *s3.CopyObjectInput, _ ...func
 	if f.failCopy != 0 && f.copies == f.failCopy {
 		return nil, errors.New("boom")
 	}
-	src := strings.TrimPrefix(aws.ToString(in.CopySource), "b/")
+	src, _ := url.PathUnescape(strings.TrimPrefix(aws.ToString(in.CopySource), "b/"))
 	o, ok := f.objs[src]
 	if !ok {
 		return nil, &types.NoSuchKey{}
+	}
+	if f.overwrite {
+		o.etag = "changed"
+	}
+	if in.CopySourceIfMatch != nil && *in.CopySourceIfMatch != o.etag {
+		return nil, errors.New("PreconditionFailed")
 	}
 	c := *o
 	f.objs[aws.ToString(in.Key)] = &c
@@ -86,7 +95,7 @@ func (f *fakeS3) CopyObject(_ context.Context, in *s3.CopyObjectInput, _ ...func
 func (f *fakeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
 	b, _ := io.ReadAll(in.Body)
 	h := sha256.Sum256(b)
-	f.objs[aws.ToString(in.Key)] = &obj{data: b, size: int64(len(b)), cksum: base64.StdEncoding.EncodeToString(h[:])}
+	f.objs[aws.ToString(in.Key)] = &obj{etag: "e" + aws.ToString(in.Key), data: b, size: int64(len(b)), cksum: base64.StdEncoding.EncodeToString(h[:])}
 	return &s3.PutObjectOutput{}, nil
 }
 func (f *fakeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
@@ -122,7 +131,7 @@ func hexOf(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h
 
 func stage(f *fakeS3, commit, path string, data []byte) {
 	h := sha256.Sum256(data)
-	f.objs["incoming/"+slug+"/"+commit+"/"+path] = &obj{data: data, size: int64(len(data)), cksum: base64.StdEncoding.EncodeToString(h[:])}
+	f.objs["incoming/"+slug+"/"+commit+"/"+path] = &obj{etag: "e-" + path, data: data, size: int64(len(data)), cksum: base64.StdEncoding.EncodeToString(h[:])}
 }
 
 func snap(commit string, datas ...[]byte) hfhub.Snapshot {
@@ -326,5 +335,67 @@ func TestPromote_MultipartCopyFailureAborts(t *testing.T) {
 	}
 	if cur, _ := st.Current(context.Background(), slug); cur != "" {
 		t.Fatalf("current=%q", cur)
+	}
+}
+
+func TestPromote_OverwriteBetweenVerifyAndCopyFails(t *testing.T) {
+	f := newFake()
+	m := promoteSetup(f, "c1", []byte("one"))
+	f.overwrite = true
+	st := newStore(f)
+	_, err := st.Promote(context.Background(), slug, m, false)
+	if err == nil || !strings.Contains(err.Error(), "a.bin") {
+		t.Fatalf("err=%v", err)
+	}
+	if len(f.deletes) != 0 {
+		t.Fatalf("deletes=%v", f.deletes)
+	}
+	if _, ok := f.objs["models/"+slug+"/c1/km-manifest.json"]; ok {
+		t.Fatal("manifest written")
+	}
+	if cur, _ := st.Current(context.Background(), slug); cur != "" {
+		t.Fatalf("current=%q", cur)
+	}
+}
+
+func TestPromote_RefusesUnverifiedAndMissing(t *testing.T) {
+	f := newFake()
+	m := promoteSetup(f, "c1", []byte("one"))
+	stage(f, "c1", "a.bin", []byte("TAMPERED"))
+	st := newStore(f)
+	if _, err := st.Promote(context.Background(), slug, m, false); err == nil {
+		t.Fatal("want mismatch")
+	}
+	delete(f.objs, "incoming/"+slug+"/c1/a.bin")
+	if _, err := st.Promote(context.Background(), slug, m, false); err == nil {
+		t.Fatal("want missing")
+	}
+}
+
+func TestVerifyIncoming_CompositeChecksumUnder5GiBFails(t *testing.T) {
+	f := newFake()
+	s := snap("c1", []byte("one"))
+	stage(f, "c1", "a.bin", []byte("one"))
+	f.objs["incoming/"+slug+"/c1/a.bin"].cksum = "xxxx-3"
+	if _, err := newStore(f).VerifyIncoming(context.Background(), slug, s); err == nil {
+		t.Fatal("want failure")
+	}
+}
+
+func TestPutSmallFile_WritesFinalKeyAndPromoteSkipsIt(t *testing.T) {
+	f := newFake()
+	st := newStore(f)
+	if err := st.PutSmallFile(context.Background(), slug, "c1", "config.json", []byte("{}")); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := f.objs["models/"+slug+"/c1/config.json"]; !ok {
+		t.Fatal("not at final key")
+	}
+	m := Manifest{Repo: "o/m", Commit: "c1", Files: []ManifestFile{{Path: "config.json", Size: 2, SHA256: hexOf([]byte("{}")), Verify: VerifyLaptop}}}
+	if _, err := st.Promote(context.Background(), slug, m, false); err != nil {
+		t.Fatal(err)
+	}
+	if f.copies != 0 {
+		t.Fatal("small file copied")
 	}
 }
