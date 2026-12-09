@@ -445,6 +445,14 @@ func RunUninitWithDeps(cfg *config.Config, runner UninitRunner, lister SandboxLi
 	destroyed := 0
 	var backendDriftModules []string
 	for _, mod := range modules {
+		if mod.keepOnUninit {
+			if b := cfg.GetModelLibraryBucket(); mod.name == "model-library" && b != "" {
+				fmt.Printf("  Keeping %s: bucket %s is never destroyed by uninit. To delete it deliberately: empty every object version and delete marker, then `aws s3 rb s3://%s`.\n", mod.name, b, b)
+			} else {
+				fmt.Printf("  Keeping %s (data module; never destroyed by uninit)\n", mod.name)
+			}
+			continue
+		}
 		if _, err := os.Stat(mod.dir); os.IsNotExist(err) {
 			fmt.Printf("  Skipping %s (directory not found)\n", mod.name)
 			continue
