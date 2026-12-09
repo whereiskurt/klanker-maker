@@ -29,7 +29,15 @@ type S3API interface {
 	GetObject(ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options)) (*s3.GetObjectOutput, error)
 	ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 	DeleteObject(ctx context.Context, in *s3.DeleteObjectInput, opts ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
+	CreateMultipartUpload(ctx context.Context, in *s3.CreateMultipartUploadInput, opts ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error)
+	UploadPartCopy(ctx context.Context, in *s3.UploadPartCopyInput, opts ...func(*s3.Options)) (*s3.UploadPartCopyOutput, error)
+	CompleteMultipartUpload(ctx context.Context, in *s3.CompleteMultipartUploadInput, opts ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error)
+	AbortMultipartUpload(ctx context.Context, in *s3.AbortMultipartUploadInput, opts ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error)
 }
+
+// CopyPartSize is the byte range of each UploadPartCopy part (512 MiB; S3
+// allows 5 MiB-5 GiB per part and at most 10,000 parts).
+const CopyPartSize int64 = 512 * 1024 * 1024
 
 // Store is the model library in one bucket.
 type Store struct {
@@ -146,11 +154,16 @@ func (s *Store) getText(ctx context.Context, key string) ([]byte, error) {
 // only then deletes the incoming/ objects. Any failure leaves incoming/ intact.
 func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent bool) (wroteCurrent bool, err error) {
 	for _, f := range m.Files {
-		_, err := s.S3.CopyObject(ctx, &s3.CopyObjectInput{
-			Bucket:     aws.String(s.Bucket),
-			Key:        aws.String(s.ModelKey(slug, m.Commit, f.Path)),
-			CopySource: aws.String(s.Bucket + "/" + s.IncomingKey(slug, m.Commit, f.Path)),
-		})
+		var err error
+		if f.Size > SinglePartLimit {
+			err = s.multipartCopy(ctx, s.IncomingKey(slug, m.Commit, f.Path), s.ModelKey(slug, m.Commit, f.Path), f.Size)
+		} else {
+			_, err = s.S3.CopyObject(ctx, &s3.CopyObjectInput{
+				Bucket:     aws.String(s.Bucket),
+				Key:        aws.String(s.ModelKey(slug, m.Commit, f.Path)),
+				CopySource: aws.String(s.Bucket + "/" + s.IncomingKey(slug, m.Commit, f.Path)),
+			})
+		}
 		if err != nil {
 			return false, fmt.Errorf("copy %s: %w", f.Path, err)
 		}
@@ -298,6 +311,47 @@ func (s *Store) Remove(ctx context.Context, slug, commit string) error {
 		if _, err := s.S3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.Bucket), Key: aws.String(k)}); err != nil {
 			return fmt.Errorf("delete %s: %w", k, err)
 		}
+	}
+	return nil
+}
+
+// multipartCopy copies a >5 GB object with UploadPartCopy over CopyPartSize
+// byte ranges, aborting the upload on any failure.
+func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64) error {
+	cu, err := s.S3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(s.Bucket), Key: aws.String(dst),
+	})
+	if err != nil {
+		return err
+	}
+	abort := func() {
+		_, _ = s.S3.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{
+			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
+		})
+	}
+	var parts []types.CompletedPart
+	for off, n := int64(0), int32(1); off < size; off, n = off+CopyPartSize, n+1 {
+		end := off + CopyPartSize - 1
+		if end > size-1 {
+			end = size - 1
+		}
+		out, err := s.S3.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
+			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
+			PartNumber: aws.Int32(n), CopySource: aws.String(s.Bucket + "/" + src),
+			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),
+		})
+		if err != nil {
+			abort()
+			return fmt.Errorf("part %d: %w", n, err)
+		}
+		parts = append(parts, types.CompletedPart{PartNumber: aws.Int32(n), ETag: out.CopyPartResult.ETag})
+	}
+	if _, err := s.S3.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
+		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
+	}); err != nil {
+		abort()
+		return err
 	}
 	return nil
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"sort"
 	"strings"
@@ -27,10 +28,35 @@ type obj struct {
 }
 
 type fakeS3 struct {
-	objs     map[string]*obj
-	copies   int
-	failCopy int // fail the Nth copy (1-based), 0 = never
-	deletes  []string
+	objs      map[string]*obj
+	copies    int
+	failCopy  int // fail the Nth copy (1-based), 0 = never
+	deletes   []string
+	copied    []string // keys copied via plain CopyObject
+	ranges    []string
+	completes int
+	aborts    int
+	failPart  int // fail the Nth UploadPartCopy, 0 = never
+}
+
+func (f *fakeS3) CreateMultipartUpload(_ context.Context, in *s3.CreateMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
+	return &s3.CreateMultipartUploadOutput{UploadId: aws.String("u1")}, nil
+}
+func (f *fakeS3) UploadPartCopy(_ context.Context, in *s3.UploadPartCopyInput, _ ...func(*s3.Options)) (*s3.UploadPartCopyOutput, error) {
+	f.ranges = append(f.ranges, aws.ToString(in.CopySourceRange))
+	if f.failPart != 0 && len(f.ranges) == f.failPart {
+		return nil, errors.New("part boom")
+	}
+	return &s3.UploadPartCopyOutput{CopyPartResult: &types.CopyPartResult{ETag: aws.String("e")}}, nil
+}
+func (f *fakeS3) CompleteMultipartUpload(_ context.Context, in *s3.CompleteMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
+	f.completes++
+	f.objs[aws.ToString(in.Key)] = &obj{}
+	return &s3.CompleteMultipartUploadOutput{}, nil
+}
+func (f *fakeS3) AbortMultipartUpload(_ context.Context, _ *s3.AbortMultipartUploadInput, _ ...func(*s3.Options)) (*s3.AbortMultipartUploadOutput, error) {
+	f.aborts++
+	return &s3.AbortMultipartUploadOutput{}, nil
 }
 
 func newFake() *fakeS3 { return &fakeS3{objs: map[string]*obj{}} }
@@ -44,6 +70,7 @@ func (f *fakeS3) HeadObject(_ context.Context, in *s3.HeadObjectInput, _ ...func
 }
 func (f *fakeS3) CopyObject(_ context.Context, in *s3.CopyObjectInput, _ ...func(*s3.Options)) (*s3.CopyObjectOutput, error) {
 	f.copies++
+	f.copied = append(f.copied, aws.ToString(in.Key))
 	if f.failCopy != 0 && f.copies == f.failCopy {
 		return nil, errors.New("boom")
 	}
@@ -253,5 +280,51 @@ func TestBuildManifest_SmallFileSHA(t *testing.T) {
 	m := BuildManifest(s, map[string]string{"config.json": "abc"}, time.Now())
 	if m.Files[0].SHA256 != "abc" || m.Files[0].Verify != VerifyLaptop {
 		t.Fatalf("%+v", m.Files[0])
+	}
+}
+
+func bigManifest() Manifest {
+	return Manifest{Repo: "o/m", Commit: "c1", Files: []ManifestFile{{Path: "big.bin", Size: 6 << 30, Verify: VerifyServe}}}
+}
+
+func TestPromote_LargeFileUsesMultipartCopy(t *testing.T) {
+	f := newFake()
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{size: 6 << 30}
+	if _, err := newStore(f).Promote(context.Background(), slug, bigManifest(), false); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.copied) != 0 || f.completes != 1 || f.aborts != 0 {
+		t.Fatalf("copied=%v completes=%d aborts=%d", f.copied, f.completes, f.aborts)
+	}
+	if len(f.ranges) != 12 {
+		t.Fatalf("parts=%d", len(f.ranges))
+	}
+	var next int64
+	for _, r := range f.ranges {
+		var a, b int64
+		if _, err := fmt.Sscanf(r, "bytes=%d-%d", &a, &b); err != nil || a != next || b-a+1 != CopyPartSize {
+			t.Fatalf("range %s next=%d", r, next)
+		}
+		next = b + 1
+	}
+	if next != 6<<30 {
+		t.Fatalf("covered %d", next)
+	}
+}
+
+func TestPromote_MultipartCopyFailureAborts(t *testing.T) {
+	f := newFake()
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{size: 6 << 30}
+	f.failPart = 3
+	st := newStore(f)
+	_, err := st.Promote(context.Background(), slug, bigManifest(), false)
+	if err == nil || !strings.Contains(err.Error(), "big.bin") {
+		t.Fatalf("err=%v", err)
+	}
+	if f.aborts != 1 || f.completes != 0 || len(f.deletes) != 0 {
+		t.Fatalf("aborts=%d completes=%d deletes=%v", f.aborts, f.completes, f.deletes)
+	}
+	if cur, _ := st.Current(context.Background(), slug); cur != "" {
+		t.Fatalf("current=%q", cur)
 	}
 }
