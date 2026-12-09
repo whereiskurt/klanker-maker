@@ -1,0 +1,210 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
+	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
+	kmaws "github.com/whereiskurt/klanker-maker/pkg/aws"
+	"github.com/whereiskurt/klanker-maker/pkg/hfhub"
+)
+
+const mCommit = "abc123def4567890abc123def4567890abc123de"
+
+func snapOf(files ...hfhub.File) hfhub.Snapshot {
+	return hfhub.Snapshot{Repo: "org/model", Commit: mCommit, Files: files}
+}
+
+func TestMirrorScript_DownloadsByCommitNotBranch(t *testing.T) {
+	s := renderMirrorScript("bkt", "org--model", snapOf(hfhub.File{Path: "a.safetensors", Size: 3, LFS: true, SHA256: "x"}), nil)
+	if !strings.Contains(s, `--revision "$COMMIT"`) || !strings.Contains(s, "COMMIT='"+mCommit+"'") {
+		t.Fatalf("not by commit:\n%s", s)
+	}
+	if strings.Contains(s, "--revision main") {
+		t.Fatal("branch revision")
+	}
+}
+
+func TestMirrorScript_SkipsVerifiedFiles(t *testing.T) {
+	snap := snapOf(
+		hfhub.File{Path: "keep.safetensors", Size: 1, LFS: true, SHA256: "a"},
+		hfhub.File{Path: "done.safetensors", Size: 1, LFS: true, SHA256: "b"},
+		hfhub.File{Path: "config.json", Size: 1},
+	)
+	s := renderMirrorScript("bkt", "s", snap, map[string]bool{"done.safetensors": true})
+	if !strings.Contains(s, "keep.safetensors") || strings.Contains(s, "done.safetensors") || strings.Contains(s, "config.json") {
+		t.Fatalf("wrong file set:\n%s", s)
+	}
+	if !strings.Contains(s, "TOTAL=1") {
+		t.Fatal("total")
+	}
+}
+
+func TestSkipSet_FromVerifyIncoming(t *testing.T) {
+	snap := snapOf(
+		hfhub.File{Path: "a", Size: 1, LFS: true}, hfhub.File{Path: "b", Size: 1, LFS: true}, hfhub.File{Path: "c.json", Size: 1})
+	skip := skipSetFrom(snap, []string{"b"})
+	if !skip["a"] || skip["b"] || skip["c.json"] || len(skip) != 1 {
+		t.Fatalf("skip=%v", skip)
+	}
+	s := renderMirrorScript("bkt", "s", snap, skip)
+	if strings.Contains(s, "mirror_one 1 'a'") || !strings.Contains(s, "'b'") {
+		t.Fatalf("script:\n%s", s)
+	}
+}
+
+func TestMirrorScript_UsesSHA256Checksum(t *testing.T) {
+	s := renderMirrorScript("bkt", "s", snapOf(hfhub.File{Path: "a", Size: 1, LFS: true, SHA256: "x"}), nil)
+	if !strings.Contains(s, "--checksum-algorithm SHA256") || !strings.Contains(s, "sha256sum") {
+		t.Fatal(s)
+	}
+}
+
+func TestMirrorScript_SinglePartUnder5GiB(t *testing.T) {
+	const gib = int64(1) << 30
+	s := renderMirrorScript("bkt", "s", snapOf(
+		hfhub.File{Path: "small.bin", Size: 4 * gib, LFS: true, SHA256: "x"},
+		hfhub.File{Path: "big.bin", Size: 6 * gib, LFS: true, SHA256: "y"}), nil)
+	// branch is decided per file from the size argument against the 5 GiB limit
+	if !strings.Contains(s, "s3api put-object") || !strings.Contains(s, "aws s3 cp") || !strings.Contains(s, "-le 5368709120") {
+		t.Fatal(s)
+	}
+	if !strings.Contains(s, "mirror_one 1 'small.bin' 4294967296") || !strings.Contains(s, "mirror_one 2 'big.bin' 6442450944") {
+		t.Fatal(s)
+	}
+}
+
+func TestMirrorScript_RunsUnderBash(t *testing.T) {
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("no bash")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	os.MkdirAll(bin, 0o755)
+	calls := filepath.Join(dir, "calls.log")
+	stub := func(name, body string) {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// hf download REPO PATH --revision C --local-dir DIR
+	stub("hf", `echo "hf $*" >> `+calls+`
+mkdir -p "$(dirname "$7/$3")"; echo payload > "$7/$3"`)
+	stub("sha256sum", `echo "deadbeef  $1"`)
+	stub("aws", `echo "aws $*" >> `+calls)
+	stub("km-env", `[ "$1" = list ] && echo HF_TOKEN && exit 0
+echo "km-env $*" >> `+calls+`
+shift 3; exec "$@"`)
+	progress := filepath.Join(dir, "p")
+	tmp := filepath.Join(dir, "tmp")
+	snap := snapOf(hfhub.File{Path: "sub/w.safetensors", Size: 8, LFS: true, SHA256: "deadbeef"})
+	script := renderMirrorScript("bkt", "org--model", snap, nil)
+	run := func(s string) (string, error) {
+		c := exec.Command("bash", "-c", s)
+		c.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "KM_MIRROR_TMP="+tmp, "KM_MIRROR_PROGRESS="+progress)
+		out, err := c.CombinedOutput()
+		return string(out), err
+	}
+	if out, err := run(script); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	b, _ := os.ReadFile(calls)
+	log := string(b)
+	for _, w := range []string{"--revision " + mCommit, "km-env exec --only HF_TOKEN", "--bucket bkt", "--key incoming/org--model/" + mCommit + "/sub/w.safetensors", "--checksum-algorithm SHA256"} {
+		if !strings.Contains(log, w) {
+			t.Errorf("missing %q in\n%s", w, log)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "sub", "w.safetensors")); err == nil {
+		t.Error("local file not deleted")
+	}
+	if p, _ := os.ReadFile(progress); !strings.Contains(string(p), "1/1") {
+		t.Errorf("progress=%q", p)
+	}
+	// checksum mismatch fails and names the file
+	bad := renderMirrorScript("bkt", "org--model", snapOf(hfhub.File{Path: "w.safetensors", Size: 8, LFS: true, SHA256: "other"}), nil)
+	out, err := run(bad)
+	if err == nil || !strings.Contains(out, "w.safetensors") {
+		t.Fatalf("want failure naming file, err=%v out=%s", err, out)
+	}
+}
+
+func TestPickMirrorBox(t *testing.T) {
+	home1 := kmaws.SandboxRecord{SandboxID: "sb-1", Alias: "one", Status: "running"}
+	home2 := kmaws.SandboxRecord{SandboxID: "sb-2", Status: "running"}
+	linked := kmaws.SandboxRecord{SandboxID: "sb-3", Status: "running", LaunchAccount: "gpu"}
+	stopped := kmaws.SandboxRecord{SandboxID: "sb-4", Status: "stopped"}
+	cases := []struct {
+		name string
+		recs []kmaws.SandboxRecord
+		on   string
+		want string
+		err  string
+	}{
+		{"on id", []kmaws.SandboxRecord{home1, home2}, "sb-2", "sb-2", ""},
+		{"on alias", []kmaws.SandboxRecord{home1, home2}, "one", "sb-1", ""},
+		{"single", []kmaws.SandboxRecord{home1, linked, stopped}, "", "sb-1", ""},
+		{"none", []kmaws.SandboxRecord{stopped}, "", "", "no running"},
+		{"two", []kmaws.SandboxRecord{home1, home2}, "", "", "sb-1 (one), sb-2"},
+		{"linked only", []kmaws.SandboxRecord{linked}, "", "", "sb-3"},
+		{"on linked", []kmaws.SandboxRecord{linked}, "sb-3", "", "linked account"},
+		{"on missing", []kmaws.SandboxRecord{home1}, "zz", "", "not found"},
+	}
+	for _, c := range cases {
+		got, err := pickMirrorBox(c.recs, c.on)
+		if c.err != "" {
+			if err == nil || !strings.Contains(err.Error(), c.err) {
+				t.Errorf("%s: err=%v", c.name, err)
+			}
+			continue
+		}
+		if err != nil || got.SandboxID != c.want {
+			t.Errorf("%s: %v %v", c.name, got.SandboxID, err)
+		}
+	}
+}
+
+type mirrorFakeSSM struct {
+	cmds []string
+	out  []string // stdout for successive commands
+	n    int
+}
+
+func (f *mirrorFakeSSM) SendCommand(_ context.Context, in *ssm.SendCommandInput, _ ...func(*ssm.Options)) (*ssm.SendCommandOutput, error) {
+	f.cmds = append(f.cmds, in.Parameters["commands"][0])
+	return &ssm.SendCommandOutput{Command: &ssmtypes.Command{CommandId: awssdk.String("c")}}, nil
+}
+func (f *mirrorFakeSSM) GetCommandInvocation(_ context.Context, _ *ssm.GetCommandInvocationInput, _ ...func(*ssm.Options)) (*ssm.GetCommandInvocationOutput, error) {
+	o := f.out[f.n]
+	f.n++
+	return &ssm.GetCommandInvocationOutput{Status: ssmtypes.CommandInvocationStatusSuccess, StandardOutputContent: awssdk.String(o)}, nil
+}
+
+func TestRunMirrorOnBox(t *testing.T) {
+	old := mirrorPollInterval
+	mirrorPollInterval = 0
+	defer func() { mirrorPollInterval = old }()
+	f := &mirrorFakeSSM{out: []string{"started\n", "PROG:1/2 a\n", "PROG:2/2 b\nRC:0\n"}}
+	var w bytes.Buffer
+	if err := runMirrorOnBox(context.Background(), f, "i-1", "echo hi", &w); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(w.String(), "1/2 a") || !strings.Contains(w.String(), "2/2 b") {
+		t.Fatalf("progress=%q", w.String())
+	}
+	if !strings.Contains(f.cmds[0], "base64 -d") || !strings.Contains(f.cmds[0], "setsid") {
+		t.Fatal(f.cmds[0])
+	}
+	f = &mirrorFakeSSM{out: []string{"started\n", "RC:1\nLOG:mirror failed: w.bin: upload\n"}}
+	err := runMirrorOnBox(context.Background(), f, "i-1", "echo hi", &w)
+	if err == nil || !strings.Contains(err.Error(), "w.bin") {
+		t.Fatalf("err=%v", err)
+	}
+}
