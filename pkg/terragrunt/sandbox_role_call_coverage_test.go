@@ -125,6 +125,7 @@ var operatorHintCalls = map[string]string{
 	"doctor.go ses set-active-receipt-rule-set":     "doctor remediation",
 	"doctor.go ses describe-receipt-rule-set":       "doctor remediation",
 	"doctor.go ses delete-receipt-rule":             "doctor remediation",
+	"uninit.go s3 rb":                               "printed hint for deleting the kept model library bucket",
 	"doctor.go ec2 delete-volume":                   "doctor remediation (target-account creds)",
 }
 

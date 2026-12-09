@@ -390,6 +390,9 @@ export KM_SANDBOX_EMAIL="{{ .SandboxEmail }}"
 export KM_SANDBOX_FROM_EMAIL="{{ .SandboxEmail }}"
 export KM_EMAIL_ADDRESS="{{ .SandboxEmail }}"
 export KM_ARTIFACTS_BUCKET="{{ .KMArtifactsBucket }}"
+{{- if .KMModelLibraryBucket }}
+export KM_MODEL_LIBRARY_BUCKET="{{ .KMModelLibraryBucket }}"
+{{- end }}
 {{- if .OperatorEmail }}
 export KM_OPERATOR_EMAIL="{{ .OperatorEmail }}"
 {{- end }}
@@ -6398,9 +6401,10 @@ type userDataParams struct {
 	CaptureDir       string
 	// ExecLogDir is where the exec tracer writes the process trace. Root-only:
 	// argv is recorded unredacted and includes root's own.
-	ExecLogDir         string
-	GitHubAllowedRepos string // comma-separated GitHub repos from profile.sourceAccess.github.allowedRepos
-	KMArtifactsBucket  string // from config env var KM_ARTIFACTS_BUCKET
+	ExecLogDir           string
+	GitHubAllowedRepos   string // comma-separated GitHub repos from profile.sourceAccess.github.allowedRepos
+	KMArtifactsBucket    string // from config env var KM_ARTIFACTS_BUCKET
+	KMModelLibraryBucket string // from KM_MODEL_LIBRARY_BUCKET; export rendered only when non-empty
 	// Filesystem enforcement (section 2.5)
 	ReadOnlyPaths []string
 	WritablePaths []string
@@ -7166,14 +7170,15 @@ func generateUserData(p *profile.SandboxProfile, sandboxID string, secretPaths [
 		// binary's own built-in defaults (cmd/km-netpolicy/capture.go); they
 		// are literals here, not an import, because cmd/km-netpolicy is an
 		// unimportable "main" package.
-		FlowLogDir:         flowlog.DefaultDir,
-		NetpolicyPinFile:   netpolicy.DefaultPinPath,
-		CaptureSock:        "/run/km/capture.sock",
-		CaptureDir:         "/var/lib/km/capture",
-		ExecLogDir:         execlog.DefaultDir,
-		GitHubAllowedRepos: joinGitHubAllowedRepos(p),
-		KMArtifactsBucket:  artifactsBucket,
-		UseSpot:            useSpot,
+		FlowLogDir:           flowlog.DefaultDir,
+		NetpolicyPinFile:     netpolicy.DefaultPinPath,
+		CaptureSock:          "/run/km/capture.sock",
+		CaptureDir:           "/var/lib/km/capture",
+		ExecLogDir:           execlog.DefaultDir,
+		GitHubAllowedRepos:   joinGitHubAllowedRepos(p),
+		KMArtifactsBucket:    artifactsBucket,
+		KMModelLibraryBucket: os.Getenv("KM_MODEL_LIBRARY_BUCKET"),
+		UseSpot:              useSpot,
 		// Email fields — every sandbox gets an email identity.
 		SandboxEmail:       sandboxID + "@" + emailDomain,
 		EmailDomain:        emailDomain,

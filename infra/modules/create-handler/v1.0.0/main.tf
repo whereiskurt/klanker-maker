@@ -114,6 +114,8 @@ resource "aws_lambda_function" "create_handler" {
   environment {
     variables = {
       KM_ARTIFACTS_BUCKET = var.artifact_bucket_name
+      # Model library: create compiles the ec2spot grant + identity export from this.
+      KM_MODEL_LIBRARY_BUCKET = var.model_library_bucket
       KM_EMAIL_DOMAIN     = var.email_domain
       KM_OPERATOR_EMAIL   = var.operator_email
       KM_STATE_BUCKET     = var.state_bucket

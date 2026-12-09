@@ -40,6 +40,7 @@ terraform {
 inputs = {
   lambda_zip_path      = "${local.repo_root}/build/create-handler.zip"
   artifact_bucket_name = get_env("KM_ARTIFACTS_BUCKET", "")
+  model_library_bucket = get_env("KM_MODEL_LIBRARY_BUCKET", "")
 
   # Phase 126 (REQ-126-LAUNCH): grants sts:AssumeRole on each registered link's
   # launcher role so a REMOTE create can provision into the linked account.
