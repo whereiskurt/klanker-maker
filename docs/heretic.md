@@ -17,6 +17,20 @@ km shell heretic
 `--local` because a GPU launch can outlast the create-handler Lambda's 900 s
 limit when capacity is tight (see `docs/operational-gotchas.md`).
 
+**When us-east-1 is out of L40S capacity**, `profiles/gpu-heretic-4x-use2.yaml`
+is the same box in us-east-2 through the `mgmt-use2` capacity link
+(`docs/cross-account-capacity-borrowing.md`):
+
+```bash
+km capacity --type g6e.4xlarge --launch-account mgmt-use2
+km create profiles/gpu-heretic-4x-use2.yaml heretic2 --local
+```
+
+A linked box cannot decrypt the home account's SOPS bundle, so that leaf has
+none: Hugging Face downloads are anonymous (gated repos fail; the default
+mirror is ungated) and Bifrost has no cloud API keys. Both leaves are built
+from `profiles/base/gpu/heretic.yaml`.
+
 The default model is `id-2/Qwen3.8-27B-Uncensored-FP8`, an ungated mirror of
 the gated `orcarouter/Qwen3.8-27B-Uncensored-FP8`. Every shard, `config.json`
 and the chat template carry the same LFS sha256 as the original (checked
