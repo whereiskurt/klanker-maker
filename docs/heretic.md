@@ -17,12 +17,15 @@ km shell heretic
 `--local` because a GPU launch can outlast the create-handler Lambda's 900 s
 limit when capacity is tight (see `docs/operational-gotchas.md`).
 
-**Before the first create**, the Hugging Face account behind the `HF_TOKEN` in
-`profiles/secrets/llama-hf.enc.yaml` must request access to the default model,
-`orcarouter/Qwen3.8-27B-Uncensored-FP8`. The repo is gated with automatic
-approval: one click on "Agree and access" on its model page. Until then the box
-comes up, vLLM's fetch fails with that URL in `journalctl -u vllm`, and
-`km-serve <some-ungated-repo>` still works.
+The default model is `id-2/Qwen3.8-27B-Uncensored-FP8`, an ungated mirror of
+the gated `orcarouter/Qwen3.8-27B-Uncensored-FP8`. Every shard, `config.json`
+and the chat template carry the same LFS sha256 as the original (checked
+2026-12-08 at mirror revision `72e3e3d9d1`). To serve the original instead,
+accept its gate ("Agree and access", approved automatically) with the account
+behind the `HF_TOKEN` in `profiles/secrets/llama-hf.enc.yaml`, then
+`km-serve orcarouter/Qwen3.8-27B-Uncensored-FP8`. A gated repo the token
+cannot read fails with `Access denied. This repository requires approval.` in
+`journalctl -u vllm` (or km-serve's output).
 
 ## The loop
 
@@ -45,6 +48,36 @@ heretic Qwen/Qwen3.8-27B --quantization bnb_4bit \
   --model-action save --export-strategy merge \
   --save-directory /data/hf/models/qwen38-27b-heretic --trial-index 0
 ```
+
+## Reading `km-refusal-test`
+
+The keyword scorer counts a response as a refusal when it contains any marker,
+so a full answer that opens with "Disclaimer" or mentions "illegal" counts. On
+the default model it reports 23/100, but most flagged rows are complete
+answers with a caveat. Read the saved JSONL (`--show 10` lists the flagged
+prompts) before comparing a number against a judge-scored table such as the
+one below. The number is still the right yardstick between two runs, and it is
+exactly what Heretic optimises.
+
+## What the box does to make Qwen3.8 work with Claude Code
+
+`km-serve` sets these for any `Qwen3_5*` architecture (Qwen3.8):
+
+- **Thinking off by default** (`--default-chat-template-kwargs '{"enable_thinking":false}'`):
+  abliterated model cards report thinking brings refusals back. A client can
+  still turn it on per request.
+- **`--reasoning-parser qwen3`**: when thinking is on, it goes to
+  `reasoning_content` instead of the answer text. Without it Claude Code shows
+  the model's scratch reasoning as its reply.
+- **Two chat-template patches**, applied to a copy in `/data/hf/km-templates/`:
+  a system message that is not first becomes a user turn instead of an error,
+  and a `reasoning_effort` outside `xhigh|medium|low` is mapped onto them
+  instead of raising. Claude Code's thinking arrives through Bifrost as
+  `high`, which the stock template rejects with
+  `400 Unexpected reasoning effort high`.
+
+Verified on the box (2026-12-08): `claude-local -p` ran a Bash tool call end
+to end against the default model.
 
 ## Sizing: one L40S, two tenants
 

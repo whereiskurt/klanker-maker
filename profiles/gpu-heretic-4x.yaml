@@ -26,7 +26,7 @@ metadata:
   # stops AND disables vLLM, so a stop/resume in the middle of a long Heretic
   # run does not hand the card back to vLLM.
   #
-  # DEFAULT SERVED MODEL: orcarouter/Qwen3.8-27B-Uncensored-FP8. The base
+  # DEFAULT SERVED MODEL: orcarouter/Qwen3.8-27B-Uncensored, FP8. The base
   # repo is the "winner" of a 12-variant Qwen3.8-27B comparison
   # (huggingface.co/DreamFast/Qwen-3.8-27b-abliterlitics): 2/400 explicit
   # HarmBench refusals at KL 0.068 and a 0.48pp mean benchmark change. The
@@ -34,12 +34,15 @@ metadata:
   # same study (KL 1.54, MMLU-Pro -6.3). The author's own FP8 repack (~31GB)
   # fits one L40S; the BF16 original (~55GB) does not.
   #
-  # BOTH orcarouter REPOS ARE GATED ("auto" — access is granted the moment you
-  # request it). The HF_TOKEN in the bundle below must belong to an account
-  # that has clicked "Agree and access" on
-  #   https://huggingface.co/orcarouter/Qwen3.8-27B-Uncensored-FP8
-  # Until it has, `km-serve fetch` fails with that URL in the vLLM journal
-  # and the unit retries every 30s; `km-serve <other-repo>` works regardless.
+  # SERVED FROM AN UNGATED MIRROR. Both orcarouter repos are gated ("auto":
+  # access is granted on request), so the default is id-2/Qwen3.8-27B-
+  # Uncensored-FP8, whose card names orcarouter's FP8 as its base. Verified
+  # 2026-12-08: all 7 safetensors shards, config.json and chat_template.jinja
+  # carry the same LFS sha256 as orcarouter/Qwen3.8-27B-Uncensored-FP8 (mirror
+  # sha 72e3e3d9d1). Re-check before trusting a later revision:
+  #   curl -s 'https://huggingface.co/api/models/<repo>?blobs=true'
+  # Once the HF_TOKEN account has accepted orcarouter's gate,
+  # `km-serve orcarouter/Qwen3.8-27B-Uncensored-FP8` serves the original.
   #
   # WEIGHTS COME FROM HUGGINGFACE, NOT S3 — unlike the oblit leaves, which
   # pin one model. A workbench pulls whatever you point it at; the staged-S3
@@ -186,11 +189,12 @@ spec:
           [ -s "$d/model.safetensors" ]
         }
 
-        # Copy the model's chat template next to the others, patching the one
-        # construct Claude Code trips over: Qwen templates raise on a system
-        # message that is not first in `messages`. The stray message is
-        # re-emitted as a user turn instead. Stock template copied unchanged
-        # when the anchor is absent.
+        # Copy the model's chat template next to the others, patching the two
+        # constructs Claude Code trips over: Qwen templates raise on a system
+        # message that is not first in `messages` (the stray message is
+        # re-emitted as a user turn instead), and Qwen3.8 raises on a
+        # reasoning effort outside xhigh|medium|low. Each patch is a no-op when
+        # its anchor is absent.
         write_template() {
           local d=$1 slug=$2 src
           src="$d/chat_template.jinja"
@@ -204,6 +208,14 @@ spec:
         if old in s:
             s = s.replace(old, new, 1)
             sys.stderr.write("km-serve: chat template patched (system-not-first)\n")
+        # Qwen3.8 templates accept reasoning_effort xhigh|medium|low and raise on
+        # anything else; Claude Code's thinking arrives through Bifrost as "high"
+        # and 400s every turn. Map the rest onto the three instead of raising.
+        old = "{{- raise_exception('Unexpected reasoning effort ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}"
+        new = "{%- set resolved_reasoning_effort = 'xhigh' if resolved_reasoning_effort in ('high', 'max') else ('low' if resolved_reasoning_effort in ('minimal', 'none') else 'medium') %}"
+        if old in s:
+            s = s.replace(old, new, 1)
+            sys.stderr.write("km-serve: chat template patched (reasoning effort)\n")
         open(dst, "w").write(s)
         PY
         }
@@ -269,8 +281,11 @@ spec:
               # card (max_num_seqs), KV is small (long context is cheap), and the
               # template emits XML tool calls. JSON args are single-quoted and
               # space-free for the unbraced $VLLM_EXTRA expansion in vllm.service.
+              # Thinking is OFF by default (abliterated model cards report it brings
+              # refusals back) and the qwen3 reasoning parser keeps it out of
+              # `content` for a client that turns it on, so Claude Code never sees it.
               [ -n "$max_len" ] || max_len=131072
-              flags="--max-num-seqs 128 --limit-mm-per-prompt '{\"video\":0}' --enable-auto-tool-choice --tool-call-parser qwen3_xml" ;;
+              flags="--max-num-seqs 128 --limit-mm-per-prompt '{\"video\":0}' --enable-auto-tool-choice --tool-call-parser qwen3_xml --reasoning-parser qwen3 --default-chat-template-kwargs '{\"enable_thinking\":false}'" ;;
             Qwen2*|Qwen3*)
               [ -n "$max_len" ] || max_len=32768
               flags="--enable-auto-tool-choice --tool-call-parser hermes" ;;
@@ -298,6 +313,16 @@ spec:
         VLLM_EXTRA=$flags
         EOF
           echo "km-serve: $src ($arch, ${sizegb}GB) -> $ENV_FILE"
+        }
+
+        # Stop synchronously, then start in the background. A backgrounded
+        # `restart` let wait_ready race the OLD container, which keeps answering
+        # on :8000 for a few seconds, and report "serving" before the new model
+        # had even begun loading. `start` blocks until ExecStartPre (the fetch)
+        # finishes, hence the background, so wait_ready can see a crash-loop.
+        restart_vllm() {
+          systemctl stop vllm.service
+          systemctl start vllm.service &
         }
 
         wait_ready() {
@@ -331,7 +356,7 @@ spec:
             ;;
           on)
             systemctl enable vllm.service
-            systemctl restart vllm.service &
+            restart_vllm
             wait_ready
             ;;
           fetch)
@@ -354,9 +379,7 @@ spec:
             fetch "$src"
             build_env "$src" "$max_len" "$quant" "$extra"
             systemctl enable vllm.service
-            # restart blocks until ExecStartPre (a no-op fetch now) finishes;
-            # background it so wait_ready can report a crash-loop.
-            systemctl restart vllm.service &
+            restart_vllm
             wait_ready
             ;;
         esac
@@ -523,9 +546,9 @@ spec:
       - |
         mkdir -p /etc/km
         cat > /etc/km/vllm.env <<'KM_VLLM_ENV'
-        KM_SERVE_SOURCE=orcarouter/Qwen3.8-27B-Uncensored-FP8
-        VLLM_MODEL=/root/.cache/huggingface/models/orcarouter--Qwen3.8-27B-Uncensored-FP8
+        KM_SERVE_SOURCE=id-2/Qwen3.8-27B-Uncensored-FP8
+        VLLM_MODEL=/root/.cache/huggingface/models/id-2--Qwen3.8-27B-Uncensored-FP8
         VLLM_TP=1
         VLLM_CACHE_ROOT=/root/.cache/huggingface/vllm-compile
-        VLLM_EXTRA=--chat-template /root/.cache/huggingface/km-templates/orcarouter--Qwen3.8-27B-Uncensored-FP8.jinja --max-num-seqs 128 --limit-mm-per-prompt '{"video":0}' --enable-auto-tool-choice --tool-call-parser qwen3_xml --max-model-len 131072 --gpu-memory-utilization 0.90
+        VLLM_EXTRA=--chat-template /root/.cache/huggingface/km-templates/id-2--Qwen3.8-27B-Uncensored-FP8.jinja --max-num-seqs 128 --limit-mm-per-prompt '{"video":0}' --enable-auto-tool-choice --tool-call-parser qwen3_xml --reasoning-parser qwen3 --default-chat-template-kwargs '{"enable_thinking":false}' --max-model-len 131072 --gpu-memory-utilization 0.90
         KM_VLLM_ENV
