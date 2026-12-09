@@ -14,6 +14,7 @@
 
 - Bucket name: `{prefix}-models-{application-account-id}-{region-label}` (this install: `km-models-052251888500-use1`), created only in the install's primary region.
 - Layout: `models/<owner>--<name>/<commit>/<file>`, `models/<owner>--<name>/<commit>/km-manifest.json`, `models/<owner>--<name>/current`, `incoming/<owner>--<name>/<commit>/<file>`.
+- File size: no limit. Files up to 5 GB are verified at promotion by S3's stored SHA-256; larger ones by size at promotion and by full SHA-256 on the box at serve time.
 - Mirror filter: include `*.safetensors`, `*.json`, `*.jinja`, `*.txt`, `*.model`, `tokenizer*`; exclude `*.gguf`, `*.bin`, `*.pth`, `original/*`. A filtered set with no `.safetensors` is an error.
 - Bucket: versioning on, SSE-S3, public access blocked, `BucketOwnerEnforced`, noncurrent versions expire after 30 days, `prevent_destroy = true`, never destroyed by `km uninit`.
 - Home sandbox IAM: `s3:GetObject` + `s3:ListBucket` on the library; `s3:PutObject` on `incoming/*` only; no `s3:DeleteObject`. Every home sandbox, unconditionally.
@@ -25,7 +26,7 @@
 
 1. **A repo re-written upstream between `add` resolving and the box downloading.** The box downloads by commit sha, never a branch name, so the bytes match the manifest; covered in Task 6 (`TestMirrorScript_DownloadsByCommitNotBranch`).
 2. **A failed or interrupted add.** It leaves `incoming/` objects and no `current`; a re-run must resume (skip objects already in `incoming/` whose checksum matches), not start over. Task 6 (`TestAdd_ResumesFromIncoming`).
-3. **An LFS file over 5 GB.** A single PutObject cannot hold it, so S3 cannot store a full-object SHA-256. v1 refuses before any download, naming the file and its size; Task 4 (`TestResolve_RejectsLFSFileOver5GB`).
+3. **An LFS file over 5 GB.** The box uploads it multipart (any size works), but S3 then stores only a composite checksum, so promotion cannot compare it to Hugging Face's SHA-256 without downloading. Promotion checks its size and marks it `verify: "serve"` in the manifest; `km-serve` hashes every file before vLLM loads anything, so a tampered big file is never served. Task 5 (`TestVerifyIncoming_LargeFileChecksSizeAndDefersHash`), Task 8 (`TestKmServe_ManifestMismatchIsFatal`).
 4. **Box-side tampering or a corrupted sync.** `km-serve` must refuse to start vLLM on any file whose sha256 differs from `km-manifest.json`; Task 8 (`TestKmServe_ManifestMismatchIsFatal`).
 5. **A gated repo with no usable token on the laptop.** Small-file download 401/403 must say which repo, and how to supply a token, before any box work starts; Task 4 (`TestFetchSmallFile_GatedWithoutTokenNamesFix`).
 
@@ -98,12 +99,12 @@
   - `type File struct { Path string; Size int64; LFS bool; SHA256 string /* LFS only */; GitSHA1 string /* non-LFS: blob oid */ }`
   - `type Snapshot struct { Repo, Commit string; Gated bool; Files []File }`
   - `type Client struct { BaseURL string; Token string; HTTP *http.Client }`
-  - `func (c *Client) Resolve(ctx context.Context, repo, revision string) (Snapshot, error)` — applies the mirror filter; errors on no `.safetensors`, and on any LFS file `> 5*1024*1024*1024` bytes (message names the file and size).
+  - `func (c *Client) Resolve(ctx context.Context, repo, revision string) (Snapshot, error)` — applies the mirror filter; errors on no `.safetensors`. Files of any size are accepted.
   - `func (c *Client) FetchFile(ctx context.Context, repo, commit, path string) ([]byte, error)` — `resolve/<commit>/<path>`; 401/403 → error naming the repo, the model page URL, and "set HF_TOKEN or pass --sops-file".
   - `func Include(path string) bool` — the filter.
   - `func GitBlobSHA1(content []byte) string` — `sha1("blob " + len + "\x00" + content)` hex.
 
-- [ ] **Step 1: Failing tests** (`httptest.Server` serving the recorded JSON): `TestResolve_PinsCommitAndSplitsLFS` (commit = recorded sha, 7 LFS shards with sha256, `config.json` non-LFS with GitSHA1, no `.gguf`), `TestInclude` (table over the filter), `TestResolve_RejectsLFSFileOver5GB`, `TestResolve_NoSafetensorsIsError`, `TestGitBlobSHA1` (`GitBlobSHA1([]byte("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a"`), `TestFetchSmallFile_GatedWithoutTokenNamesFix`.
+- [ ] **Step 1: Failing tests** (`httptest.Server` serving the recorded JSON): `TestResolve_PinsCommitAndSplitsLFS` (commit = recorded sha, 7 LFS shards with sha256, `config.json` non-LFS with GitSHA1, no `.gguf`), `TestInclude` (table over the filter), `TestResolve_NoSafetensorsIsError`, `TestGitBlobSHA1` (`GitBlobSHA1([]byte("hello\n")) == "ce013625030ba8dba906f756967f9e9ca394464a"`), `TestFetchSmallFile_GatedWithoutTokenNamesFix`.
 - [ ] **Step 2:** `go test ./pkg/hfhub/ -count=1` → FAIL.
 - [ ] **Step 3:** Implement with `net/http` only; `Authorization: Bearer` when `Token != ""`.
 - [ ] **Step 4:** PASS.
@@ -117,16 +118,16 @@
 **Interfaces:**
 - Consumes: `hfhub.Snapshot`, `hfhub.File` (Task 4); name consts (Task 1).
 - Produces:
-  - `type Manifest struct { Repo, Commit string; MirroredAt time.Time; Files []ManifestFile }`, `type ManifestFile struct { Path string; Size int64; SHA256 string }`
+  - `type Manifest struct { Repo, Commit string; MirroredAt time.Time; Files []ManifestFile }`, `type ManifestFile struct { Path string; Size int64; SHA256 string; Verify string /* "s3" | "serve" | "laptop" */ }`; const `SinglePartLimit int64 = 5 * 1024 * 1024 * 1024`
   - `type S3API interface` (HeadObject, CopyObject, PutObject, GetObject, ListObjectsV2, DeleteObject)
   - `type Store struct { S3 S3API; Bucket string }`
   - `(s *Store) IncomingKey(slug, commit, path string) string` / `ModelKey(...)`
-  - `(s *Store) VerifyIncoming(ctx, slug string, snap hfhub.Snapshot) (missing []string, err error)` — `HeadObject` with `ChecksumMode: ENABLED`; compares base64 `ChecksumSHA256` to the hex sha256; any mismatch is an error naming the file; absent objects are returned as `missing`.
+  - `(s *Store) VerifyIncoming(ctx, slug string, snap hfhub.Snapshot) (missing []string, err error)` — `HeadObject` with `ChecksumMode: ENABLED`. Files up to `SinglePartLimit`: compare the base64 `ChecksumSHA256` to the hex sha256 (`Verify: "s3"`). Larger files: compare `ContentLength` to the size (`Verify: "serve"`; the box hashes them). Any mismatch is an error naming the file; absent objects are returned as `missing`. Small non-LFS files are `Verify: "laptop"`.
   - `(s *Store) PutSmallFile(ctx, slug, commit, path string, body []byte) error`
   - `(s *Store) Promote(ctx, slug string, m Manifest, setCurrent bool) (wroteCurrent bool, err error)` — CopyObject each LFS file `incoming/→models/`, put manifest, write `current` when `setCurrent` or no `current` exists, delete the `incoming/` objects last.
   - `(s *Store) Current(ctx, slug) (string, error)`, `SetCurrent(ctx, slug, commit) error` (refuses a commit without a manifest), `List(ctx) ([]Entry, error)`, `Manifest(ctx, slug, commit) (Manifest, error)`, `Remove(ctx, slug, commit string) error` (`commit == ""` = whole model).
 
-- [ ] **Step 1: Failing tests** with an in-memory fake S3: `TestVerifyIncoming_MismatchNamesFile`, `TestVerifyIncoming_ReportsMissing`, `TestPromote_FirstAddSetsCurrent`, `TestPromote_ReAddKeepsCurrent`, `TestPromote_SetCurrentOverrides`, `TestPromote_DeletesIncomingOnlyAfterCopy` (fake fails the 3rd copy → no incoming deleted, no `current`), `TestSetCurrent_RefusesUnknownCommit`.
+- [ ] **Step 1: Failing tests** with an in-memory fake S3: `TestVerifyIncoming_MismatchNamesFile`, `TestVerifyIncoming_LargeFileChecksSizeAndDefersHash` (a 6 GB fake object with a composite checksum passes on size, its manifest entry says `serve`, and a wrong size fails), `TestVerifyIncoming_ReportsMissing`, `TestPromote_FirstAddSetsCurrent`, `TestPromote_ReAddKeepsCurrent`, `TestPromote_SetCurrentOverrides`, `TestPromote_DeletesIncomingOnlyAfterCopy` (fake fails the 3rd copy → no incoming deleted, no `current`), `TestSetCurrent_RefusesUnknownCommit`.
 - [ ] **Step 2:** `go test ./pkg/modellib/ -count=1` → FAIL.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** PASS.
@@ -140,7 +141,7 @@
 **Interfaces:**
 - Consumes: `hfhub.Snapshot` (Task 4), `Store.VerifyIncoming` (Task 5).
 - Produces:
-  - `func renderMirrorScript(bucket, slug string, snap hfhub.Snapshot, skip map[string]bool) string` — bash. Per LFS file not in `skip`: `hf download <repo> <path> --revision <commit> --local-dir <tmp>` (via `/data/heretic/hfcli/bin/hf`; prefixed by `km-env exec --only HF_TOKEN --` when `km-env list` shows it) → `sha256sum` compare → `aws s3 cp --checksum-algorithm SHA256 <file> s3://<bucket>/incoming/<slug>/<commit>/<path>` → delete the local file. Writes `<n>/<total>` progress to `/tmp/km-mirror-<slug>.progress`; exits non-zero naming the file on any failure.
+  - `func renderMirrorScript(bucket, slug string, snap hfhub.Snapshot, skip map[string]bool) string` — bash. Per LFS file not in `skip`: `hf download <repo> <path> --revision <commit> --local-dir <tmp>` (via `/data/heretic/hfcli/bin/hf`; prefixed by `km-env exec --only HF_TOKEN --` when `km-env list` shows it) → `sha256sum` compare → `aws s3 cp --checksum-algorithm SHA256 <file> s3://<bucket>/incoming/<slug>/<commit>/<path>` (multipart above 5 GB happens automatically) → delete the local file. Writes `<n>/<total>` progress to `/tmp/km-mirror-<slug>.progress`; exits non-zero naming the file on any failure.
   - `func runMirrorOnBox(ctx, ssm SSMSender, instanceID, script string, progress io.Writer) error` — base64 + `bash` (SSM runs dash), `setsid` detach with a `.rc` sentinel, polled every 10s.
   - `func pickMirrorBox(records []SandboxRecord, onFlag string) (SandboxRecord, error)` — `--on` wins; else exactly one running sandbox with no `launch_account`; else an error listing candidates; a linked box is rejected by name.
 
