@@ -1,0 +1,257 @@
+package modellib
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"io"
+	"sort"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+
+	"github.com/whereiskurt/klanker-maker/pkg/hfhub"
+)
+
+type obj struct {
+	data  []byte
+	size  int64
+	cksum string
+}
+
+type fakeS3 struct {
+	objs     map[string]*obj
+	copies   int
+	failCopy int // fail the Nth copy (1-based), 0 = never
+	deletes  []string
+}
+
+func newFake() *fakeS3 { return &fakeS3{objs: map[string]*obj{}} }
+
+func (f *fakeS3) HeadObject(_ context.Context, in *s3.HeadObjectInput, _ ...func(*s3.Options)) (*s3.HeadObjectOutput, error) {
+	o, ok := f.objs[aws.ToString(in.Key)]
+	if !ok {
+		return nil, &types.NotFound{}
+	}
+	return &s3.HeadObjectOutput{ContentLength: aws.Int64(o.size), ChecksumSHA256: aws.String(o.cksum)}, nil
+}
+func (f *fakeS3) CopyObject(_ context.Context, in *s3.CopyObjectInput, _ ...func(*s3.Options)) (*s3.CopyObjectOutput, error) {
+	f.copies++
+	if f.failCopy != 0 && f.copies == f.failCopy {
+		return nil, errors.New("boom")
+	}
+	src := strings.TrimPrefix(aws.ToString(in.CopySource), "b/")
+	o, ok := f.objs[src]
+	if !ok {
+		return nil, &types.NoSuchKey{}
+	}
+	c := *o
+	f.objs[aws.ToString(in.Key)] = &c
+	return &s3.CopyObjectOutput{}, nil
+}
+func (f *fakeS3) PutObject(_ context.Context, in *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	b, _ := io.ReadAll(in.Body)
+	h := sha256.Sum256(b)
+	f.objs[aws.ToString(in.Key)] = &obj{data: b, size: int64(len(b)), cksum: base64.StdEncoding.EncodeToString(h[:])}
+	return &s3.PutObjectOutput{}, nil
+}
+func (f *fakeS3) GetObject(_ context.Context, in *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	o, ok := f.objs[aws.ToString(in.Key)]
+	if !ok {
+		return nil, &types.NoSuchKey{}
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(o.data))}, nil
+}
+func (f *fakeS3) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	var keys []string
+	for k := range f.objs {
+		if strings.HasPrefix(k, aws.ToString(in.Prefix)) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	out := &s3.ListObjectsV2Output{}
+	for _, k := range keys {
+		out.Contents = append(out.Contents, types.Object{Key: aws.String(k)})
+	}
+	return out, nil
+}
+func (f *fakeS3) DeleteObject(_ context.Context, in *s3.DeleteObjectInput, _ ...func(*s3.Options)) (*s3.DeleteObjectOutput, error) {
+	f.deletes = append(f.deletes, aws.ToString(in.Key))
+	delete(f.objs, aws.ToString(in.Key))
+	return &s3.DeleteObjectOutput{}, nil
+}
+
+const slug = "o--m"
+
+func hexOf(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
+func stage(f *fakeS3, commit, path string, data []byte) {
+	h := sha256.Sum256(data)
+	f.objs["incoming/"+slug+"/"+commit+"/"+path] = &obj{data: data, size: int64(len(data)), cksum: base64.StdEncoding.EncodeToString(h[:])}
+}
+
+func snap(commit string, datas ...[]byte) hfhub.Snapshot {
+	s := hfhub.Snapshot{Repo: "o/m", Commit: commit}
+	for i, d := range datas {
+		s.Files = append(s.Files, hfhub.File{Path: string(rune('a'+i)) + ".bin", Size: int64(len(d)), LFS: true, SHA256: hexOf(d)})
+	}
+	return s
+}
+
+func newStore(f *fakeS3) *Store { return &Store{S3: f, Bucket: "b"} }
+
+func TestVerifyIncoming_MismatchNamesFile(t *testing.T) {
+	f := newFake()
+	s := snap("c1", []byte("one"), []byte("two"))
+	stage(f, "c1", "a.bin", []byte("one"))
+	stage(f, "c1", "b.bin", []byte("TWO"))
+	_, err := newStore(f).VerifyIncoming(context.Background(), slug, s)
+	if err == nil || !strings.Contains(err.Error(), "b.bin") {
+		t.Fatalf("want mismatch naming b.bin, got %v", err)
+	}
+}
+
+func TestVerifyIncoming_LargeFileChecksSizeAndDefersHash(t *testing.T) {
+	f := newFake()
+	big := int64(6) << 30
+	s := hfhub.Snapshot{Repo: "o/m", Commit: "c1", Files: []hfhub.File{{Path: "big.bin", Size: big, LFS: true, SHA256: hexOf([]byte("x"))}}}
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{size: big, cksum: "abcd-7"}
+	st := newStore(f)
+	if miss, err := st.VerifyIncoming(context.Background(), slug, s); err != nil || len(miss) != 0 {
+		t.Fatalf("want pass, got %v %v", miss, err)
+	}
+	if m := BuildManifest(s, nil, time.Now()); m.Files[0].Verify != VerifyServe {
+		t.Fatalf("verify=%s", m.Files[0].Verify)
+	}
+	f.objs["incoming/"+slug+"/c1/big.bin"].size = big - 1
+	if _, err := st.VerifyIncoming(context.Background(), slug, s); err == nil {
+		t.Fatal("want size mismatch")
+	}
+}
+
+func TestVerifyIncoming_ReportsMissing(t *testing.T) {
+	f := newFake()
+	s := snap("c1", []byte("one"), []byte("two"))
+	stage(f, "c1", "a.bin", []byte("one"))
+	miss, err := newStore(f).VerifyIncoming(context.Background(), slug, s)
+	if err != nil || len(miss) != 1 || miss[0] != "b.bin" {
+		t.Fatalf("got %v %v", miss, err)
+	}
+}
+
+func promoteSetup(f *fakeS3, commit string, datas ...[]byte) Manifest {
+	s := snap(commit, datas...)
+	for i, d := range datas {
+		stage(f, commit, string(rune('a'+i))+".bin", d)
+	}
+	return BuildManifest(s, nil, time.Now())
+}
+
+func TestPromote_FirstAddSetsCurrent(t *testing.T) {
+	f := newFake()
+	m := promoteSetup(f, "c1", []byte("one"))
+	st := newStore(f)
+	wrote, err := st.Promote(context.Background(), slug, m, false)
+	if err != nil || !wrote {
+		t.Fatalf("%v %v", wrote, err)
+	}
+	if cur, _ := st.Current(context.Background(), slug); cur != "c1" {
+		t.Fatalf("current=%q", cur)
+	}
+	if _, ok := f.objs["models/"+slug+"/c1/a.bin"]; !ok {
+		t.Fatal("not copied")
+	}
+	if _, ok := f.objs["incoming/"+slug+"/c1/a.bin"]; ok {
+		t.Fatal("incoming not deleted")
+	}
+	if got, err := st.Manifest(context.Background(), slug, "c1"); err != nil || got.Commit != "c1" {
+		t.Fatalf("manifest %v %v", got, err)
+	}
+}
+
+func TestPromote_ReAddKeepsCurrent(t *testing.T) {
+	f := newFake()
+	st := newStore(f)
+	st.Promote(context.Background(), slug, promoteSetup(f, "c1", []byte("one")), false)
+	wrote, err := st.Promote(context.Background(), slug, promoteSetup(f, "c2", []byte("two")), false)
+	if err != nil || wrote {
+		t.Fatalf("%v %v", wrote, err)
+	}
+	if cur, _ := st.Current(context.Background(), slug); cur != "c1" {
+		t.Fatalf("current=%q", cur)
+	}
+}
+
+func TestPromote_SetCurrentOverrides(t *testing.T) {
+	f := newFake()
+	st := newStore(f)
+	st.Promote(context.Background(), slug, promoteSetup(f, "c1", []byte("one")), false)
+	wrote, err := st.Promote(context.Background(), slug, promoteSetup(f, "c2", []byte("two")), true)
+	if err != nil || !wrote {
+		t.Fatalf("%v %v", wrote, err)
+	}
+	if cur, _ := st.Current(context.Background(), slug); cur != "c2" {
+		t.Fatalf("current=%q", cur)
+	}
+}
+
+func TestPromote_DeletesIncomingOnlyAfterCopy(t *testing.T) {
+	f := newFake()
+	m := promoteSetup(f, "c1", []byte("1"), []byte("2"), []byte("3"))
+	f.failCopy = 3
+	st := newStore(f)
+	if _, err := st.Promote(context.Background(), slug, m, false); err == nil {
+		t.Fatal("want error")
+	}
+	if len(f.deletes) != 0 {
+		t.Fatalf("deleted %v", f.deletes)
+	}
+	if cur, _ := st.Current(context.Background(), slug); cur != "" {
+		t.Fatalf("current=%q", cur)
+	}
+}
+
+func TestSetCurrent_RefusesUnknownCommit(t *testing.T) {
+	f := newFake()
+	st := newStore(f)
+	if err := st.SetCurrent(context.Background(), slug, "nope"); err == nil {
+		t.Fatal("want error")
+	}
+	st.Promote(context.Background(), slug, promoteSetup(f, "c1", []byte("one")), false)
+	st.Promote(context.Background(), slug, promoteSetup(f, "c2", []byte("two")), false)
+	if err := st.SetCurrent(context.Background(), slug, "c2"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestListRemove(t *testing.T) {
+	f := newFake()
+	st := newStore(f)
+	st.Promote(context.Background(), slug, promoteSetup(f, "c1", []byte("one")), false)
+	es, err := st.List(context.Background())
+	if err != nil || len(es) != 1 || es[0].Current != "c1" || len(es[0].Commits) != 1 {
+		t.Fatalf("%v %v", es, err)
+	}
+	if err := st.Remove(context.Background(), slug, ""); err != nil {
+		t.Fatal(err)
+	}
+	if es, _ := st.List(context.Background()); len(es) != 0 {
+		t.Fatalf("%v", es)
+	}
+}
+
+func TestBuildManifest_SmallFileSHA(t *testing.T) {
+	s := hfhub.Snapshot{Repo: "o/m", Commit: "c", Files: []hfhub.File{{Path: "config.json", Size: 3}}}
+	m := BuildManifest(s, map[string]string{"config.json": "abc"}, time.Now())
+	if m.Files[0].SHA256 != "abc" || m.Files[0].Verify != VerifyLaptop {
+		t.Fatalf("%+v", m.Files[0])
+	}
+}

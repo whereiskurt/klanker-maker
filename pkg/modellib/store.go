@@ -1,0 +1,303 @@
+package modellib
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
+
+	kmaws "github.com/whereiskurt/klanker-maker/pkg/aws"
+	"github.com/whereiskurt/klanker-maker/pkg/hfhub"
+)
+
+// S3API is the subset of the S3 client the store uses.
+type S3API interface {
+	HeadObject(ctx context.Context, in *s3.HeadObjectInput, opts ...func(*s3.Options)) (*s3.HeadObjectOutput, error)
+	CopyObject(ctx context.Context, in *s3.CopyObjectInput, opts ...func(*s3.Options)) (*s3.CopyObjectOutput, error)
+	PutObject(ctx context.Context, in *s3.PutObjectInput, opts ...func(*s3.Options)) (*s3.PutObjectOutput, error)
+	GetObject(ctx context.Context, in *s3.GetObjectInput, opts ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+	ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, opts ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
+	DeleteObject(ctx context.Context, in *s3.DeleteObjectInput, opts ...func(*s3.Options)) (*s3.DeleteObjectOutput, error)
+}
+
+// Store is the model library in one bucket.
+type Store struct {
+	S3     S3API
+	Bucket string
+}
+
+// Entry is one model in the library.
+type Entry struct {
+	Slug    string
+	Current string   // commit sha, "" if none
+	Commits []string // sorted
+}
+
+func (s *Store) IncomingKey(slug, commit, path string) string {
+	return kmaws.ModelLibraryIncomingPrefix + slug + "/" + commit + "/" + path
+}
+
+func (s *Store) ModelKey(slug, commit, path string) string {
+	return kmaws.ModelLibraryModelsPrefix + slug + "/" + commit + "/" + path
+}
+
+func (s *Store) currentKey(slug string) string {
+	return kmaws.ModelLibraryModelsPrefix + slug + "/" + kmaws.ModelLibraryCurrentFile
+}
+
+func (s *Store) manifestKey(slug, commit string) string {
+	return s.ModelKey(slug, commit, kmaws.ModelLibraryManifestFile)
+}
+
+func isNotFound(err error) bool {
+	var nf *types.NotFound
+	var nk *types.NoSuchKey
+	if errors.As(err, &nf) || errors.As(err, &nk) {
+		return true
+	}
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		switch ae.ErrorCode() {
+		case "NotFound", "NoSuchKey", "404":
+			return true
+		}
+	}
+	return false
+}
+
+// VerifyIncoming checks every file of snap staged under incoming/<slug>/<commit>/.
+// Absent objects are returned in missing (not an error). LFS files up to
+// SinglePartLimit are compared by S3's stored full-object SHA-256; larger ones
+// by size only (their composite checksum is never compared). Non-LFS files are
+// checked by size.
+func (s *Store) VerifyIncoming(ctx context.Context, slug string, snap hfhub.Snapshot) (missing []string, err error) {
+	for _, f := range snap.Files {
+		key := s.IncomingKey(slug, snap.Commit, f.Path)
+		out, herr := s.S3.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: aws.String(s.Bucket), Key: aws.String(key), ChecksumMode: types.ChecksumModeEnabled,
+		})
+		if herr != nil {
+			if isNotFound(herr) {
+				missing = append(missing, f.Path)
+				continue
+			}
+			return missing, fmt.Errorf("head %s: %w", key, herr)
+		}
+		if f.LFS && f.Size <= SinglePartLimit {
+			want, derr := hex.DecodeString(f.SHA256)
+			if derr != nil {
+				return missing, fmt.Errorf("%s: bad sha256 from Hugging Face: %w", f.Path, derr)
+			}
+			got := aws.ToString(out.ChecksumSHA256)
+			if got != base64.StdEncoding.EncodeToString(want) {
+				return missing, fmt.Errorf("%s: checksum mismatch (S3 has %q, Hugging Face sha256 %s)", f.Path, got, f.SHA256)
+			}
+			continue
+		}
+		if got := aws.ToInt64(out.ContentLength); got != f.Size {
+			return missing, fmt.Errorf("%s: size mismatch (S3 has %d, expected %d)", f.Path, got, f.Size)
+		}
+	}
+	return missing, nil
+}
+
+// PutSmallFile stages a small file (written by the laptop) under incoming/,
+// with a SHA-256 checksum computed by the SDK.
+func (s *Store) PutSmallFile(ctx context.Context, slug, commit, path string, body []byte) error {
+	_, err := s.S3.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(s.Bucket), Key: aws.String(s.IncomingKey(slug, commit, path)),
+		Body: bytes.NewReader(body), ChecksumAlgorithm: types.ChecksumAlgorithmSha256,
+	})
+	if err != nil {
+		return fmt.Errorf("put %s: %w", path, err)
+	}
+	return nil
+}
+
+func (s *Store) putText(ctx context.Context, key string, b []byte) error {
+	_, err := s.S3.PutObject(ctx, &s3.PutObjectInput{
+		Bucket: aws.String(s.Bucket), Key: aws.String(key), Body: bytes.NewReader(b),
+	})
+	return err
+}
+
+func (s *Store) getText(ctx context.Context, key string) ([]byte, error) {
+	out, err := s.S3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.Bucket), Key: aws.String(key)})
+	if err != nil {
+		return nil, err
+	}
+	defer out.Body.Close()
+	return io.ReadAll(out.Body)
+}
+
+// Promote copies every manifest file from incoming/ to models/, writes the
+// manifest, sets `current` (when setCurrent, or when the model has none), and
+// only then deletes the incoming/ objects. Any failure leaves incoming/ intact.
+func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent bool) (wroteCurrent bool, err error) {
+	for _, f := range m.Files {
+		_, err := s.S3.CopyObject(ctx, &s3.CopyObjectInput{
+			Bucket:     aws.String(s.Bucket),
+			Key:        aws.String(s.ModelKey(slug, m.Commit, f.Path)),
+			CopySource: aws.String(s.Bucket + "/" + s.IncomingKey(slug, m.Commit, f.Path)),
+		})
+		if err != nil {
+			return false, fmt.Errorf("copy %s: %w", f.Path, err)
+		}
+	}
+	mb, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	if err := s.putText(ctx, s.manifestKey(slug, m.Commit), mb); err != nil {
+		return false, fmt.Errorf("put manifest: %w", err)
+	}
+	if !setCurrent {
+		cur, cerr := s.Current(ctx, slug)
+		if cerr != nil {
+			return false, cerr
+		}
+		setCurrent = cur == ""
+	}
+	if setCurrent {
+		if err := s.putText(ctx, s.currentKey(slug), []byte(m.Commit)); err != nil {
+			return false, fmt.Errorf("put current: %w", err)
+		}
+		wroteCurrent = true
+	}
+	for _, f := range m.Files {
+		if _, err := s.S3.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(s.Bucket), Key: aws.String(s.IncomingKey(slug, m.Commit, f.Path)),
+		}); err != nil {
+			return wroteCurrent, fmt.Errorf("delete incoming %s: %w", f.Path, err)
+		}
+	}
+	return wroteCurrent, nil
+}
+
+// Current returns the model's current commit, or "" when none is set.
+func (s *Store) Current(ctx context.Context, slug string) (string, error) {
+	b, err := s.getText(ctx, s.currentKey(slug))
+	if err != nil {
+		if isNotFound(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
+}
+
+// SetCurrent points current at commit; the commit must have a manifest.
+func (s *Store) SetCurrent(ctx context.Context, slug, commit string) error {
+	if _, err := s.S3.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: aws.String(s.Bucket), Key: aws.String(s.manifestKey(slug, commit)),
+	}); err != nil {
+		if isNotFound(err) {
+			return fmt.Errorf("model %s has no revision %s", slug, commit)
+		}
+		return err
+	}
+	return s.putText(ctx, s.currentKey(slug), []byte(commit))
+}
+
+// Manifest reads a revision's manifest.
+func (s *Store) Manifest(ctx context.Context, slug, commit string) (Manifest, error) {
+	var m Manifest
+	b, err := s.getText(ctx, s.manifestKey(slug, commit))
+	if err != nil {
+		return m, err
+	}
+	return m, json.Unmarshal(b, &m)
+}
+
+func (s *Store) listKeys(ctx context.Context, prefix string) ([]string, error) {
+	var keys []string
+	var tok *string
+	for {
+		out, err := s.S3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+			Bucket: aws.String(s.Bucket), Prefix: aws.String(prefix), ContinuationToken: tok,
+		})
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range out.Contents {
+			keys = append(keys, aws.ToString(o.Key))
+		}
+		if !aws.ToBool(out.IsTruncated) || out.NextContinuationToken == nil {
+			return keys, nil
+		}
+		tok = out.NextContinuationToken
+	}
+}
+
+// List returns every model in the library with its revisions and current.
+func (s *Store) List(ctx context.Context) ([]Entry, error) {
+	keys, err := s.listKeys(ctx, kmaws.ModelLibraryModelsPrefix)
+	if err != nil {
+		return nil, err
+	}
+	by := map[string]*Entry{}
+	for _, k := range keys {
+		rest := strings.TrimPrefix(k, kmaws.ModelLibraryModelsPrefix)
+		parts := strings.SplitN(rest, "/", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		e := by[parts[0]]
+		if e == nil {
+			e = &Entry{Slug: parts[0]}
+			by[parts[0]] = e
+		}
+		if len(parts) == 3 && parts[2] == kmaws.ModelLibraryManifestFile {
+			e.Commits = append(e.Commits, parts[1])
+		}
+	}
+	var out []Entry
+	for _, e := range by {
+		sort.Strings(e.Commits)
+		if e.Current, err = s.Current(ctx, e.Slug); err != nil {
+			return nil, err
+		}
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
+	return out, nil
+}
+
+// Remove deletes one revision, or the whole model when commit is "". Removing
+// the current revision also clears `current`.
+func (s *Store) Remove(ctx context.Context, slug, commit string) error {
+	prefix := kmaws.ModelLibraryModelsPrefix + slug + "/"
+	if commit != "" {
+		prefix += commit + "/"
+		cur, err := s.Current(ctx, slug)
+		if err != nil {
+			return err
+		}
+		if cur == commit {
+			if _, err := s.S3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.Bucket), Key: aws.String(s.currentKey(slug))}); err != nil {
+				return err
+			}
+		}
+	}
+	keys, err := s.listKeys(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if _, err := s.S3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: aws.String(s.Bucket), Key: aws.String(k)}); err != nil {
+			return fmt.Errorf("delete %s: %w", k, err)
+		}
+	}
+	return nil
+}
