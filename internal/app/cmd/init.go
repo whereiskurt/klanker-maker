@@ -2272,6 +2272,11 @@ func ExportTerragruntEnvVars(cfg *config.Config) {
 
 	warnAndSetEnv("KM_ARTIFACTS_BUCKET", "artifacts_bucket", cfg.ArtifactsBucket)
 
+	// Model library bucket: derived, not configured, so no yaml drift key.
+	if b := cfg.GetModelLibraryBucket(); b != "" && os.Getenv("KM_MODEL_LIBRARY_BUCKET") == "" {
+		os.Setenv("KM_MODEL_LIBRARY_BUCKET", b) //nolint:errcheck
+	}
+
 	// KM_ACCOUNTS_* — yaml-authoritative for reads (Phase 84.3 Plan 02); exports
 	// still happen so terragrunt subprocesses see the correct values.
 	warnAndSetEnv("KM_ACCOUNTS_ORGANIZATION", "accounts.organization", cfg.OrganizationAccountID)

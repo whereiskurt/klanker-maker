@@ -911,6 +911,9 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 	if cfg.ArtifactsBucket != "" {
 		os.Setenv("KM_ARTIFACTS_BUCKET", cfg.ArtifactsBucket)
 	}
+	if b := cfg.GetModelLibraryBucket(); b != "" {
+		os.Setenv("KM_MODEL_LIBRARY_BUCKET", b)
+	}
 	if cfg.Route53ZoneID != "" {
 		os.Setenv("KM_ROUTE53_ZONE_ID", cfg.Route53ZoneID)
 	}

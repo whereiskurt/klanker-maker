@@ -2003,6 +2003,16 @@ func (c *Config) GetResourcePrefix() string {
 	return c.ResourcePrefix
 }
 
+// GetModelLibraryBucket returns the install's model-library bucket name
+// ("{prefix}-models-{account}-{regionLabel}", matching
+// awspkg.ModelLibraryBucketName), or "" when the application account is unset.
+func (c *Config) GetModelLibraryBucket() string {
+	if c == nil || c.ApplicationAccountID == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, c.GetRegionLabel())
+}
+
 // GetNATGatewayEnabled returns whether the install-level per-AZ NAT gateway
 // toggle (network.nat_gateway) is on. Nil-safe: a nil receiver or a nil
 // Network.NATGateway pointer (key absent from km-config.yaml) both resolve to
