@@ -82,6 +82,26 @@ func TestMirrorScript_SinglePartUnder5GiB(t *testing.T) {
 }
 
 func TestMirrorScript_RunsUnderBash(t *testing.T) {
+	runMirrorStubbed(t, `mkdir -p "$(dirname "$8/$4")"; echo payload > "$8/$4"`, false)
+}
+
+func TestMirrorScript_RefusesSymlinkDownload(t *testing.T) {
+	runMirrorStubbed(t, `mkdir -p "$8/sub"; ln -s /etc/hostname "$8/$4"`, true)
+}
+
+func TestMirrorScript_NoHFCLI(t *testing.T) {
+	script := renderMirrorScript("bkt", "s", snapOf(hfhub.File{Path: "a", Size: 1, LFS: true, SHA256: "x"}), nil)
+	c := exec.Command("bash", "-c", script)
+	c.Env = append(os.Environ(), "KM_HF_BIN=/nonexistent/hf")
+	out, err := c.CombinedOutput()
+	ee, ok := err.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 3 || !strings.Contains(string(out), "use a gpu-heretic box") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+}
+
+func runMirrorStubbed(t *testing.T, hfBody string, wantSymlinkRefusal bool) {
+	t.Helper()
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("no bash")
 	}
@@ -95,10 +115,15 @@ func TestMirrorScript_RunsUnderBash(t *testing.T) {
 		}
 	}
 	// hf download REPO PATH --revision C --local-dir DIR
-	stub("hf", `echo "hf $*" >> `+calls+`
-mkdir -p "$(dirname "$7/$3")"; echo payload > "$7/$3"`)
+	// hf download REPO -- PATH --revision C --local-dir DIR
+	stub("hf", `echo "hf $* home=$HF_HOME" >> `+calls+`
+`+hfBody)
+	stub("runuser", `echo "runuser $*" >> `+calls+`
+shift 3; exec "$@"`)
+	stub("chown", `exit 0`)
 	stub("sha256sum", `echo "deadbeef  $1"`)
 	stub("aws", `echo "aws $*" >> `+calls)
+	stub("realpath", `python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"`)
 	stub("km-env", `[ "$1" = list ] && echo HF_TOKEN && exit 0
 echo "km-env $*" >> `+calls+`
 shift 3; exec "$@"`)
@@ -108,27 +133,37 @@ shift 3; exec "$@"`)
 	script := renderMirrorScript("bkt", "org--model", snap, nil)
 	run := func(s string) (string, error) {
 		c := exec.Command("bash", "-c", s)
-		c.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "KM_MIRROR_TMP="+tmp, "KM_MIRROR_PROGRESS="+progress)
+		c.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "KM_HF_BIN="+filepath.Join(bin, "hf"), "KM_MIRROR_WORK="+filepath.Join(dir, "work"), "KM_MIRROR_TMP="+tmp, "KM_MIRROR_PROGRESS="+progress)
 		out, err := c.CombinedOutput()
 		return string(out), err
+	}
+	if wantSymlinkRefusal {
+		out, err := run(script)
+		b, _ := os.ReadFile(calls)
+		if err == nil || !strings.Contains(out, "sub/w.safetensors") && !strings.Contains(out, "w.safetensors") || strings.Contains(string(b), "aws ") {
+			t.Fatalf("want refusal, nothing uploaded; err=%v out=%s calls=%s", err, out, b)
+		}
+		return
 	}
 	if out, err := run(script); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	b, _ := os.ReadFile(calls)
 	log := string(b)
-	for _, w := range []string{"--revision " + mCommit, "km-env exec --only HF_TOKEN", "--bucket bkt", "--key incoming/org--model/" + mCommit + "/sub/w.safetensors", "--checksum-algorithm SHA256"} {
+	for _, w := range []string{"runuser -u sandbox", "-- sub/w.safetensors --revision " + mCommit, "home=" + tmp + "/.hf-home", "km-env exec --only HF_TOKEN", "--bucket bkt", "--key incoming/org--model/" + mCommit + "/sub/w.safetensors", "--checksum-algorithm SHA256"} {
 		if !strings.Contains(log, w) {
 			t.Errorf("missing %q in\n%s", w, log)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(tmp, "sub", "w.safetensors")); err == nil {
-		t.Error("local file not deleted")
+	if _, err := os.Stat(filepath.Join(dir, "work", "blob")); err == nil {
+		t.Error("root copy not deleted")
+	}
+	if _, err := os.Stat(tmp); err == nil {
+		t.Error("download dir not removed")
 	}
 	if p, _ := os.ReadFile(progress); !strings.Contains(string(p), "1/1") {
 		t.Errorf("progress=%q", p)
 	}
-	// checksum mismatch fails and names the file
 	bad := renderMirrorScript("bkt", "org--model", snapOf(hfhub.File{Path: "w.safetensors", Size: 8, LFS: true, SHA256: "other"}), nil)
 	out, err := run(bad)
 	if err == nil || !strings.Contains(out, "w.safetensors") {
@@ -191,7 +226,7 @@ func TestRunMirrorOnBox(t *testing.T) {
 	old := mirrorPollInterval
 	mirrorPollInterval = 0
 	defer func() { mirrorPollInterval = old }()
-	f := &mirrorFakeSSM{out: []string{"started\n", "PROG:1/2 a\n", "PROG:2/2 b\nRC:0\n"}}
+	f := &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", "PROG:1/2 a\n", "PROG:2/2 b\nRC:0\n", ""}}
 	var w bytes.Buffer
 	if err := runMirrorOnBox(context.Background(), f, "i-1", "echo hi", &w); err != nil {
 		t.Fatal(err)
@@ -199,12 +234,20 @@ func TestRunMirrorOnBox(t *testing.T) {
 	if !strings.Contains(w.String(), "1/2 a") || !strings.Contains(w.String(), "2/2 b") {
 		t.Fatalf("progress=%q", w.String())
 	}
-	if !strings.Contains(f.cmds[0], "base64 -d") || !strings.Contains(f.cmds[0], "setsid") {
+	if !strings.Contains(f.cmds[0], "mktemp -d /tmp/km-mirror.") || !strings.Contains(f.cmds[0], "setsid") || strings.Contains(f.cmds[1], "ls ") || !strings.Contains(f.cmds[1], "/tmp/km-mirror.AbCd1234") {
 		t.Fatal(f.cmds[0])
 	}
-	f = &mirrorFakeSSM{out: []string{"started\n", "RC:1\nLOG:mirror failed: w.bin: upload\n"}}
+	if last := f.cmds[len(f.cmds)-1]; !strings.Contains(last, "rm -rf /tmp/km-mirror.AbCd1234") {
+		t.Fatalf("no cleanup: %s", last)
+	}
+	f = &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", "RC:1\nLOG:mirror failed: w.bin: upload\n", ""}}
 	err := runMirrorOnBox(context.Background(), f, "i-1", "echo hi", &w)
 	if err == nil || !strings.Contains(err.Error(), "w.bin") {
+		t.Fatalf("err=%v", err)
+	}
+	f = &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", "RC:3\nLOG:this box has no Hugging Face CLI (/data/heretic/hfcli); use a gpu-heretic box\n", ""}}
+	err = runMirrorOnBox(context.Background(), f, "i-1", "echo hi", &w)
+	if err == nil || !strings.Contains(err.Error(), "use a gpu-heretic box") {
 		t.Fatalf("err=%v", err)
 	}
 }
