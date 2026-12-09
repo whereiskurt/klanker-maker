@@ -38,6 +38,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -480,15 +481,66 @@ inputs = {
   az_count                        = {AZ_COUNT}
   provision_efs                   = {PROVISION_EFS}
   enable_bedrock                  = {ENABLE_BEDROCK}
+  name_suffix                     = "{NAME_SUFFIX}"
   artifacts_bucket_arn             = "arn:aws:s3:::${get_env("KM_ARTIFACTS_BUCKET", "")}"
 }
 `
+
+// gpuLauncherModuleVersion is the gpu-launcher-account module every link unit
+// renders against — new enrollments, `--force` re-applies, and the unit `km
+// account rm` regenerates for a destroy alike. v1.1.0 adds name_suffix; with an
+// empty suffix its names are identical to v1.0.0, which is what lets links
+// enrolled under v1.0.0 move onto it without a rename (see linkNameSuffix).
+const gpuLauncherModuleVersion = "v1.1.0"
+
+// gpuLauncherModuleSource is the absolute path of the pinned module.
+func gpuLauncherModuleSource(repoRoot string) (string, error) {
+	return filepath.Abs(filepath.Join(repoRoot, "infra", "modules", "gpu-launcher-account", gpuLauncherModuleVersion))
+}
+
+// linkNameRE bounds a NEW link's name: it becomes part of IAM role names and
+// the results bucket name, so it must be lowercase and short enough that
+// "{prefix}-results-<12-digit-account>-<name>" fits S3's 63 characters. The
+// module's name_suffix validation enforces the same shape.
+var linkNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,23}$`)
+
+// validateNewLinkName rejects a link name that cannot be carried into the
+// target account's resource names. Links already enrolled are not re-checked:
+// a v1.0.0 link's names never contained its link name.
+func validateNewLinkName(name string) error {
+	if !linkNameRE.MatchString(name) {
+		return fmt.Errorf("link name %q is invalid: it is used in IAM role and S3 bucket names, "+
+			"so it must be 1-24 lowercase letters, digits or dashes, starting with a letter or digit", name)
+	}
+	return nil
+}
+
+// linkNameSuffix is the name_suffix a link's unit is rendered with.
+//
+// gpu-launcher-account v1.0.0 named its resources per ACCOUNT
+// ({prefix}-gpu-launcher, {prefix}-gpu-box, {prefix}-results-<account>), so a
+// target account could hold one link — and, because the launcher policy is
+// pinned to the link's region, one region. A second `km account add` into the
+// same account failed with EntityAlreadyExists after creating its network.
+// New links therefore carry "-<link-name>".
+//
+// A link enrolled under v1.0.0 is recognised by its recorded launcher role
+// ARN ending in exactly "role/{prefix}-gpu-launcher", and keeps "" — the
+// v1.0.0 names — so a `--force` re-apply or an `rm` never renames (replaces)
+// a live role or bucket. recordedLauncherARN is "" for a link not yet
+// enrolled.
+func linkNameSuffix(prefix, name, recordedLauncherARN string) string {
+	if recordedLauncherARN != "" && strings.HasSuffix(recordedLauncherARN, ":role/"+prefix+"-gpu-launcher") {
+		return ""
+	}
+	return "-" + name
+}
 
 // AccountLinkHCLParams holds every value substituted into
 // accountLinkTerragruntHCLTemplate. RunAccountAdd is the sole assembler.
 type AccountLinkHCLParams struct {
 	Name                        string
-	ModuleSource                string // absolute path to infra/modules/gpu-launcher-account/v1.0.0
+	ModuleSource                string // absolute path to infra/modules/gpu-launcher-account/<gpuLauncherModuleVersion>
 	StateBucket                 string
 	StateKey                    string
 	LockTable                   string
@@ -505,6 +557,7 @@ type AccountLinkHCLParams struct {
 	AZCount                     int
 	ProvisionEFS                bool
 	EnableBedrock               bool
+	NameSuffix                  string // see linkNameSuffix
 }
 
 // GenerateAccountLinkHCL substitutes the {PLACEHOLDER} markers in
@@ -529,6 +582,7 @@ func GenerateAccountLinkHCL(p AccountLinkHCLParams) string {
 		"{AZ_COUNT}", strconv.Itoa(p.AZCount),
 		"{PROVISION_EFS}", strconv.FormatBool(p.ProvisionEFS),
 		"{ENABLE_BEDROCK}", strconv.FormatBool(p.EnableBedrock),
+		"{NAME_SUFFIX}", p.NameSuffix,
 	)
 	return r.Replace(accountLinkTerragruntHCLTemplate)
 }
@@ -859,7 +913,9 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 	// Re-applying is a normal terraform apply against the link's own state: it
 	// converges the footprint and leaves the external id, role ARNs and network
 	// untouched.
+	recordedLauncherARN := ""
 	if link, ok := cfg.GetLaunchAccount(opts.Name); ok {
+		recordedLauncherARN = link.LauncherRoleARN
 		if !opts.Force {
 			fmt.Fprintf(out, "Launch account link %q already enrolled: launcher=%s box=%s\n",
 				opts.Name, link.LauncherRoleARN, link.BoxRoleARN)
@@ -867,7 +923,10 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 			return nil
 		}
 		fmt.Fprintf(out, "Re-applying enrolled link %q (--force): launcher=%s\n", opts.Name, link.LauncherRoleARN)
+	} else if err := validateNewLinkName(opts.Name); err != nil {
+		return err
 	}
+	nameSuffix := linkNameSuffix(cfg.GetResourcePrefix(), opts.Name, recordedLauncherARN)
 
 	// 3. Load the target account's AWS config and resolve caller identity.
 	// This profile MUST be the target account's administrator.
@@ -913,7 +972,7 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 	ExportTerragruntEnvVars(cfg)
 
 	regionLabel := compiler.RegionLabel(opts.Region)
-	moduleSource, err := filepath.Abs(filepath.Join(repoRoot, "infra", "modules", "gpu-launcher-account", "v1.0.0"))
+	moduleSource, err := gpuLauncherModuleSource(repoRoot)
 	if err != nil {
 		return fmt.Errorf("resolving module source path: %w", err)
 	}
@@ -947,6 +1006,7 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 			InstanceTypes: opts.InstanceTypes, ProvisionNetwork: opts.ProvisionNetwork,
 			SubnetID: opts.SubnetID, SecurityGroupID: opts.SecurityGroupID, AZCount: opts.AZCount,
 			ProvisionEFS: opts.ProvisionEFS, EnableBedrock: opts.EnableBedrock,
+			NameSuffix: nameSuffix,
 		})
 		if err := os.MkdirAll(unitDir, 0o700); err != nil {
 			return fmt.Errorf("creating unit directory: %w", err)
@@ -990,6 +1050,7 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 		InstanceTypes: opts.InstanceTypes, ProvisionNetwork: opts.ProvisionNetwork,
 		SubnetID: opts.SubnetID, SecurityGroupID: opts.SecurityGroupID, AZCount: opts.AZCount,
 		ProvisionEFS: opts.ProvisionEFS, EnableBedrock: opts.EnableBedrock,
+		NameSuffix: nameSuffix,
 	})
 
 	// 8. Write the unit directory + HCL, then plan and apply.
@@ -998,6 +1059,12 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 	}
 	if err := os.WriteFile(filepath.Join(unitDir, "terragrunt.hcl"), []byte(hcl), 0o600); err != nil {
 		return fmt.Errorf("writing terragrunt.hcl: %w", err)
+	}
+	// A preceding --dry-run initialises this same unit with -backend=false, and
+	// terragrunt reuses that cache: the real plan then fails with "Backend
+	// initialization required". The cache is regenerable; drop it.
+	if err := os.RemoveAll(filepath.Join(unitDir, ".terragrunt-cache")); err != nil {
+		return fmt.Errorf("clearing stale .terragrunt-cache: %w", err)
 	}
 	if err := runner.Plan(ctx, unitDir); err != nil {
 		return fmt.Errorf("terragrunt plan failed: %w", err)

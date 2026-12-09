@@ -647,6 +647,7 @@ func regenerateAccountLinkUnit(unitDir, moduleSource, name string, cfg *config.C
 		SecurityGroupID: link.SecurityGroupID,
 		AZCount:         len(link.SubnetIDs),
 		ProvisionEFS:    link.EFSID != "",
+		NameSuffix:      linkNameSuffix(cfg.GetResourcePrefix(), name, link.LauncherRoleARN),
 	})
 	if err := os.MkdirAll(unitDir, 0o700); err != nil {
 		return fmt.Errorf("creating unit directory: %w", err)
@@ -747,7 +748,7 @@ func RunAccountRm(cfg *config.Config, opts AccountRmOpts, repoRoot string, in io
 			"  AWS_PROFILE=<target-account-profile> terragrunt destroy --terragrunt-non-interactive --terragrunt-working-dir %s\n",
 			link.AccountID, unitDir)
 	} else {
-		moduleSource, merr := filepath.Abs(filepath.Join(repoRoot, "infra", "modules", "gpu-launcher-account", "v1.0.0"))
+		moduleSource, merr := gpuLauncherModuleSource(repoRoot)
 		if merr != nil {
 			return fmt.Errorf("resolving module source path: %w", merr)
 		}
