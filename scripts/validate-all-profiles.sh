@@ -73,6 +73,8 @@ PROFILES=(
   profiles/gpu-qwen38-oblit-12x.yaml
   profiles/gpu-qwen38-oblit-12x-l4.yaml
   profiles/gpu-qwen38-oblit-fp8-4x.yaml
+  # Heretic abliteration workbench: one L40S, km-serve / heretic / km-refusal-test.
+  profiles/gpu-heretic-4x.yaml
 )
 
 fail=0

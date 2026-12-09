@@ -2155,6 +2155,7 @@ this. Same deploy surface; existing sandboxes keep the gap until recreate.
 | On-box profile file (`/opt/km/.km-profile.yaml`), deploy surface, graceful degradation on pre-Phase-113 boxes | `docs/operational-gotchas.md` § Sandbox self-awareness |
 | VS Code Remote-SSH operator workflow | `klanker:vscode` skill |
 | Run a remote browser/desktop in a sandbox via km desktop | `klanker:desktop` skill |
+| Abliterate models with Heretic on a GPU sandbox and test the result — `gpu-heretic-4x`, `km-serve` / `heretic` / `km-refusal-test` / `claude-local`, the one-GPU-two-tenants rule, which published abliterated model to serve | `docs/heretic.md` |
 | Serve a local 70B model on a GPU sandbox (vLLM + Bifrost multi-provider router), reach it via VS Code / Slack codex / `km model start [--anthropic]`; G-quota + DLAMI prereqs, secret/route wiring, deploy surface | `docs/gpu-model-serving.md` (Phase 122) |
 | Cross-account k8s (IRSA) cluster onboarding | `klanker:cluster` skill |
 | Non-obvious operational footguns (deploy surface, terragrunt, teardown, Ubuntu userdata) | `docs/operational-gotchas.md` |

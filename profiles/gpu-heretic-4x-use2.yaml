@@ -1,0 +1,57 @@
+apiVersion: klankermaker.ai/v1alpha2
+kind: SandboxProfile
+metadata:
+  name: gpu-heretic-4x-use2
+  labels:
+    tier: gpu-serving
+    tool: heretic
+    instance: g6e.4xlarge
+  # The Heretic workbench (profiles/base/gpu/heretic.yaml, docs/heretic.md)
+  # launched into us-east-2 through the `mgmt-use2` capacity link, for when
+  # us-east-1's L40S fleet is dry. It was, for ~15 minutes on 2026-12-08,
+  # while us-east-2 had g6e.4xlarge in two AZs.
+  #
+  # Needs the link enrolled and registered on this install:
+  #   km account add mgmt-use2 --aws-profile <target-admin> --region us-east-2 ...
+  #   km account register mgmt-use2 --aws-profile <home>
+  #   km init --dry-run=false     # so the create-handler and ttl-handler trust it
+  # (docs/cross-account-capacity-borrowing.md). `km validate` rejects this file
+  # on an install without that link, which is why it is not in
+  # scripts/validate-all-profiles.sh.
+  #
+  # NO SECRETS BUNDLE. A linked box runs as the link's box role, which cannot
+  # decrypt home-account SOPS bundles, and the secrets broker's boot check
+  # would abort the boot. So: Hugging Face downloads are anonymous (gated
+  # repos fail; the default model's mirror is ungated), and Bifrost has no
+  # Anthropic/OpenAI keys (the local model is unaffected). Also off on a linked
+  # box: budget metering, GitHub token, Slack/GitHub inbound.
+  #
+  # Region, subnets and AZs come from the link, never from spec.runtime.region.
+  # Two things do NOT come from the link and are set here:
+  #   - the AMI: the DLAMI id is per region. This is the us-east-2 build of the
+  #     image base/gpu/serve pins for us-east-1 ("Deep Learning Base OSS Nvidia
+  #     Driver GPU AMI (Ubuntu 24.04) 20261204"). Re-resolve with the query in
+  #     base/gpu/serve.yaml, with --region us-east-2.
+  #   - azPreference: on-demand takes one launch attempt, so this is the AZ it
+  #     tries. us-east-2a and us-east-2c had capacity on 2026-12-08.
+
+extends:
+  - base/os/debian
+  - base/network/safenetwork
+  - base/userinit
+  - base/platform
+  - base/gpu/serve
+  - base/gpu/heretic
+
+spec:
+  # Bool zero-value trap (Phase 117 Pitfall 2): mixed-bool runtime block in the LEAF.
+  runtime:
+    launchAccount: mgmt-use2
+    ami: ami-05d706127ee244432
+    instanceType: g6e.4xlarge
+    region: us-east-2
+    spot: false
+    hibernation: false
+    azPreference:
+      - us-east-2a
+      - us-east-2c

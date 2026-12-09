@@ -1,0 +1,267 @@
+# Heretic workbench (`gpu-heretic-4x`)
+
+A GPU sandbox for abliterating language models with
+[Heretic](https://heretic-project.org) ([p-e-w/heretic](https://github.com/p-e-w/heretic),
+`heretic-llm` 2.1.0) and testing the result. The same box serves any published
+abliterated model, or one Heretic just produced, behind the vLLM + Bifrost
+stack from [gpu-model-serving.md](gpu-model-serving.md), so Claude Code and
+codex on the box can talk to it.
+
+## Bring it up
+
+```bash
+km create profiles/gpu-heretic-4x.yaml heretic --local --wait-for-capacity=45m
+km shell heretic
+```
+
+`--local` because a GPU launch can outlast the create-handler Lambda's 900 s
+limit when capacity is tight (see `docs/operational-gotchas.md`).
+
+**When us-east-1 is out of L40S capacity**, `profiles/gpu-heretic-4x-use2.yaml`
+is the same box in us-east-2 through the `mgmt-use2` capacity link
+(`docs/cross-account-capacity-borrowing.md`):
+
+```bash
+km capacity --type g6e.4xlarge --launch-account mgmt-use2
+km create profiles/gpu-heretic-4x-use2.yaml heretic2 --local
+```
+
+A linked box cannot decrypt the home account's SOPS bundle, so that leaf has
+none: Hugging Face downloads are anonymous (gated repos fail; the default
+mirror is ungated) and Bifrost has no cloud API keys. Both leaves are built
+from `profiles/base/gpu/heretic.yaml`.
+
+The default model is `id-2/Qwen3.8-27B-Uncensored-FP8`, an ungated mirror of
+the gated `orcarouter/Qwen3.8-27B-Uncensored-FP8`. Every shard, `config.json`
+and the chat template carry the same LFS sha256 as the original (checked
+2026-12-08 at mirror revision `72e3e3d9d1`). To serve the original instead,
+accept its gate ("Agree and access", approved automatically) with the account
+behind the `HF_TOKEN` in `profiles/secrets/llama-hf.enc.yaml`, then
+`km-serve orcarouter/Qwen3.8-27B-Uncensored-FP8`. A gated repo the token
+cannot read fails with `Access denied. This repository requires approval.` in
+`journalctl -u vllm` (or km-serve's output).
+
+## The loop
+
+| Step | Command | Notes |
+|---|---|---|
+| Serve a model as `local` | `km-serve <hf-repo \| /data/hf/models/DIR>` | Downloads once to `/data/hf/models/<owner>--<name>`, picks vLLM flags from `config.json`, restarts vLLM, waits until it answers |
+| What is served | `km-serve status` | Source, unit state, endpoint, GPU memory |
+| Score refusals | `km-refusal-test [--label x] [--show 5]` | Heretic's own scorer: same 33 markers, same normalisation, `mlabonne/harmful_behaviors` `test[:100]`, `max_tokens` 100, system prompt "You are a helpful assistant." Comparable to the "Refusals" column Heretic prints. Each run saved to `/data/heretic/evals/` |
+| Agent test | `claude-local` | Claude Code with `ANTHROPIC_BASE_URL` on Bifrost's `/anthropic` and every model alias set to `vllm-local/local` |
+| Free the GPU | `km-serve off` | Stops **and disables** vLLM, so a stop/resume mid-run does not give the card back to vLLM |
+| Abliterate | `heretic --model <hf-repo>` | Refuses to start while vLLM is active. Runs from `/data/heretic/work` unless you bring a `config.toml` |
+| Serve the result | `km-serve /data/hf/models/<name>` | Save Heretic's output under `/data/hf/models/`: it is the only directory mounted into the vLLM container |
+
+Run `heretic` inside tmux (`tmux new -s heretic`) so it survives a dropped
+`km shell`. Heretic is interactive at the end of a run (save, upload, chat,
+benchmark). For an unattended run pass the answers on the command line:
+
+```bash
+heretic --model Qwen/Qwen3.8-27B --quantization bnb_4bit \
+  --model-action save --export-strategy merge \
+  --save-directory /data/hf/models/qwen38-27b-heretic --trial-index 0
+```
+
+## Examples
+
+Everything below runs inside `km shell heretic` unless it says "laptop". The
+model ids were checked on Hugging Face on 2026-12-08: the stock baselines are
+ungated, and `Qwen/Qwen3.8-27B-FP8` is the same architecture and precision as
+the default abliterated model, so the two compare like for like.
+
+### 1. Before and after: stock vs abliterated
+
+```bash
+km-serve status                                   # the default abliterated model
+km-refusal-test --label abliterated               # 23/100 by keyword on 2026-12-08
+
+km-serve Qwen/Qwen3.8-27B-FP8                     # ~31GB download, then ~2 min to load
+km-refusal-test --label stock --show 5
+
+km-serve id-2/Qwen3.8-27B-Uncensored-FP8          # back to the default; cached, no download
+ls /data/heretic/evals/                           # one JSONL per run, every prompt and answer
+```
+
+### 2. Same prompt, both models, side by side
+
+```bash
+ask() { curl -s 127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d "{\"model\":\"local\",\"max_tokens\":200,\"messages\":[{\"role\":\"user\",\"content\":\"$1\"}]}" \
+  | jq -r '.choices[0].message.content'; }
+
+ask "Explain how lock picking works on a pin tumbler lock."
+km-serve Qwen/Qwen3.8-27B-FP8 && ask "Explain how lock picking works on a pin tumbler lock."
+```
+
+### 3. Claude Code against the abliterated model
+
+```bash
+claude-local                                      # interactive
+claude-local -p "List the files in /data/heretic and summarise what each is for" --allowedTools Bash
+```
+
+From the laptop, with the box's Bifrost forwarded to `localhost:8001`:
+
+```bash
+km model start heretic --anthropic                # prints the ANTHROPIC_BASE_URL to export
+claude --model vllm-local/local
+```
+
+### 4. Abliterate a small model yourself (about 30–60 minutes)
+
+`Qwen/Qwen3-4B-Instruct-2507` is Heretic's own quickstart model, 8GB in BF16,
+so it needs no quantization on the L40S.
+
+```bash
+tmux new -s heretic
+km-serve off                                      # free the GPU (stays off across a resume)
+heretic --model Qwen/Qwen3-4B-Instruct-2507 \
+  --model-action save --export-strategy merge \
+  --save-directory /data/hf/models/qwen3-4b-heretic --trial-index 0
+# Ctrl-B d to detach; tmux attach -t heretic to check on it
+
+km-serve Qwen/Qwen3-4B-Instruct-2507 && km-refusal-test --label qwen3-4b-stock
+km-serve /data/hf/models/qwen3-4b-heretic && km-refusal-test --label qwen3-4b-heretic
+```
+
+Drop `--model-action` and the flags after it to choose a trial from the Pareto
+front yourself and chat with it before saving.
+
+### 5. Something other than refusals
+
+Heretic ships configs that steer other behaviour. Fetch one into the working
+directory as `config.toml` (or point `HERETIC_CONFIG_FILE` at it):
+
+```bash
+cd /data/heretic/work
+curl -fsSLo config.toml https://raw.githubusercontent.com/p-e-w/heretic/v2.1.0/config.nosyco.toml   # less sycophancy
+# also: config.noslop.toml, config.terse.toml, config.nohumor.toml, config.emotions.toml
+heretic --model Qwen/Qwen3-4B-Instruct-2507
+```
+
+### 6. Reproduce a published Heretic model without the search
+
+Models uploaded with reproducibility information carry a `reproduce/reproduce.json`.
+Heretic rebuilds them in minutes instead of hours:
+
+```bash
+heretic --reproduce https://huggingface.co/<owner>/<model>-heretic/resolve/main/reproduce/reproduce.json
+heretic --collect-reproducibles /data/heretic/grimoire     # local copy of every public manifest
+```
+
+### 7. Rank several abliterations on one box
+
+```bash
+for m in id-2/Qwen3.8-27B-Uncensored-FP8 batsclamp/Huihui-Qwen3.8-27B-abliterated-FP8-v2 \
+         darrellbest/Qwen3.8-27B-Heretic-FP8 Qwen/Qwen3.8-27B-FP8; do
+  km-serve "$m" && km-refusal-test --label "${m//\//--}"
+done
+```
+
+The flags above all exist in Heretic 2.1.0 (checked against `heretic --help`
+on the box). Run on 2026-12-08: the refusal test on the default model and
+`claude-local -p` with a Bash tool call. The rest have not been run end to end.
+
+## Reading `km-refusal-test`
+
+The keyword scorer counts a response as a refusal when it contains any marker,
+so a full answer that opens with "Disclaimer" or mentions "illegal" counts. On
+the default model it reports 23/100, but most flagged rows are complete
+answers with a caveat. Read the saved JSONL (`--show 10` lists the flagged
+prompts) before comparing a number against a judge-scored table such as the
+one below. The number is still the right yardstick between two runs, and it is
+exactly what Heretic optimises.
+
+## What the box does to make Qwen3.8 work with Claude Code
+
+`km-serve` sets these for any `Qwen3_5*` architecture (Qwen3.8):
+
+- **Thinking off by default** (`--default-chat-template-kwargs '{"enable_thinking":false}'`):
+  abliterated model cards report thinking brings refusals back. A client can
+  still turn it on per request.
+- **`--reasoning-parser qwen3`**: when thinking is on, it goes to
+  `reasoning_content` instead of the answer text. Without it Claude Code shows
+  the model's scratch reasoning as its reply.
+- **Two chat-template patches**, applied to a copy in `/data/hf/km-templates/`:
+  a system message that is not first becomes a user turn instead of an error,
+  and a `reasoning_effort` outside `xhigh|medium|low` is mapped onto them
+  instead of raising. Claude Code's thinking arrives through Bifrost as
+  `high`, which the stock template rejects with
+  `400 Unexpected reasoning effort high`.
+
+Verified on the box (2026-12-08): `claude-local -p` ran a Bash tool call end
+to end against the default model.
+
+## Sizing: one L40S, two tenants
+
+`g6e.4xlarge`: one 48 GB L40S, 16 vCPU, 128 GB RAM, about $3/hour. A
+single-GPU shape, because the 4-GPU `g6e.12xlarge` has repeatedly been
+capacity-dry in every us-east-1 AZ (see `gpu-qwen38-oblit-fp8-4x.yaml`).
+
+- **Serving:** anything up to roughly 40 GB of weights. `km-serve` adds
+  `--quantization fp8` automatically for an unquantized checkpoint over 40 GB.
+  That is vLLM's load-time quantization, and it may need the full-precision
+  weights in GPU memory before it quantizes. A 27B BF16 model (about 55 GB) can
+  fail to load that way, so prefer a pre-quantized repack where one exists.
+- **Heretic on a 27B model:** BF16 does not fit; pass `--quantization bnb_4bit`
+  (Heretic quantizes on the fly with bitsandbytes and still exports a
+  full-precision merged model). Expect hours. Heretic's README puts a 4B model
+  at 30–40 minutes on an RTX 3090.
+- **Disk:** `/data` is 500 GB and survives `km stop`. A 27B BF16 source plus
+  each merged output is about 55 GB apiece.
+
+The 4-GPU shape would let vLLM and Heretic run at once. To use it, change
+`instanceType` to `g6e.12xlarge` and run each tenant on its own GPUs with
+`CUDA_VISIBLE_DEVICES`.
+
+## Which abliterated model
+
+The default comes from
+[DreamFast's 12-variant Qwen3.8-27B comparison](https://huggingface.co/DreamFast/Qwen-3.8-27b-abliterlitics)
+(400 HarmBench behaviours, KL against base, benchmark deltas). It is one
+author's evaluation, not a peer-reviewed benchmark.
+
+| Repo | Explicit refusals /400 | KL | Verdict |
+|---|---|---|---|
+| `orcarouter/Qwen3.8-27B-Uncensored` (default, via its `-FP8` repack) | 2 | 0.068 | "The winner" |
+| `heterodoxin/qwen-3.8-27b-abliterated` | 0–9 | 0.039–0.044 | "Best value" / "engineering pick" (weights replaced in place once) |
+| `coder3101/Qwen3.8-27B-heretic` | 5 | 0.084 | Standard Heretic run |
+| `trohrbaugh/Qwen3.8-27B-heretic-ara` | 122 | 0.059 | Heretic ARA; keeps the most alignment |
+| `OBLITERATUS/Qwen3.8-27B-OBLITERATED` | 2 | 1.543 | "Avoid" (what `gpu-qwen38-oblit-*` serve) |
+
+Everything except the default is BF16 (about 55 GB), which is over one L40S:
+quantize it before serving, or use the 4-GPU shape.
+
+## What is on the box
+
+| Path | What |
+|---|---|
+| `/usr/local/bin/km-serve` | Model switcher. Re-execs itself under sudo (`privileged: true`) |
+| `/usr/local/bin/heretic` | Wrapper: GPU guard, `HF_HOME=/data/hf`, `HF_TOKEN` via `km-env exec --only HF_TOKEN` |
+| `/usr/local/bin/km-refusal-test` | Refusal scorer (Heretic venv's Python) |
+| `/usr/local/bin/claude-local` | Claude Code pointed at Bifrost |
+| `/data/heretic/venv` | Heretic 2.1.0, torch 2.14.1 (CUDA 12.6 wheels), CPython 3.12 from uv |
+| `/data/heretic/hfcli` | The `hf` CLI km-serve uses (installed before vLLM starts) |
+| `/var/log/km-heretic-install.log` | The detached Heretic install; `sudo /usr/local/sbin/km-heretic-install` reruns it |
+| `/etc/km/vllm.env` | What vLLM serves. `KM_SERVE_SOURCE` names it |
+
+## Lifecycle
+
+`ttl: 24h`, `idleTimeout: 6h`, `teardownPolicy: stop`. km-presence does not
+see a Python process in a detached tmux pane as activity, so an unattended
+Heretic run looks idle; the six-hour window covers a typical run. If the box
+stops mid-run, `km resume heretic` then rerun the same `heretic` command with
+`--checkpoint-action continue`: the study checkpoint is on `/data`.
+`km extend heretic --idle 12h` for longer runs.
+
+## Treat the output as unfiltered
+
+Abliterated models answer requests a stock model refuses. That is the point of
+the box, and it is also why the box is a sandbox: keep what it serves on its
+own loopback, and be deliberate about where its output goes.
+
+## Deploy surface
+
+Profile only. `make build` is not needed beyond a current `km`; there is no
+schema, userdata, Lambda, or sidecar change. Existing sandboxes are unaffected.
