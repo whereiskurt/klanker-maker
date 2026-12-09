@@ -16,7 +16,7 @@ metadata:
   #   km-serve <hf-repo | /data/hf/models/DIR>   serve a model as `local`
   #   km-refusal-test                             refusals out of 100 harmful prompts
   #   claude-local                                Claude Code against the served model
-  #   km-serve off && heretic <hf-repo>           free the GPU, abliterate a model
+  #   km-serve off && heretic --model <hf-repo>   free the GPU, abliterate a model
   #   km-serve /data/hf/models/<saved>            serve what Heretic produced, test again
   # See docs/heretic.md.
   #
