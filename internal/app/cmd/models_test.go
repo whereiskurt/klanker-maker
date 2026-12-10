@@ -193,6 +193,9 @@ type boxFakeSSM struct {
 	cmds     []string
 	mirrored []string
 	pending  []string
+	// cancelOnPoll, when set, is called on the first progress poll (the
+	// operator's Ctrl-C mid-mirror); the job never reports an rc.
+	cancelOnPoll context.CancelFunc
 }
 
 var launchB64RE = regexp.MustCompile(`echo ([A-Za-z0-9+/=]+) \| base64 -d`)
@@ -213,6 +216,9 @@ func (b *boxFakeSSM) SendCommand(_ context.Context, in *ssm.SendCommandInput, _ 
 			b.s3.put(kmaws.ModelLibraryIncomingPrefix+slug+"/"+b.repo.commit+"/"+m[1], b.repo.files[m[1]])
 		}
 		out = "DIR:/tmp/km-mirror.AbCd1234\n"
+	case strings.Contains(c, "PROG:") && b.cancelOnPoll != nil:
+		b.cancelOnPoll()
+		out = "PROG:1/2 model-00001-of-00002.safetensors\n"
 	case strings.Contains(c, "PROG:"):
 		out = "PROG:done\nRC:0\n"
 	}
@@ -285,13 +291,18 @@ func newModelsHarness(t *testing.T, r fakeHFRepo) *modelsHarness {
 
 func (h *modelsHarness) run(t *testing.T, stdin string, args ...string) (string, error) {
 	t.Helper()
+	return h.runCtx(t, context.Background(), stdin, args...)
+}
+
+func (h *modelsHarness) runCtx(t *testing.T, ctx context.Context, stdin string, args ...string) (string, error) {
+	t.Helper()
 	c := NewModelsCmd(h.cfg)
 	var out bytes.Buffer
 	c.SetOut(&out)
 	c.SetErr(&out)
 	c.SetIn(strings.NewReader(stdin))
 	c.SetArgs(args)
-	err := c.ExecuteContext(context.Background())
+	err := c.ExecuteContext(ctx)
 	return out.String(), err
 }
 
@@ -702,5 +713,61 @@ func TestModelsShow_MarksServeVerifiedFiles(t *testing.T) {
 	}
 	if strings.Contains(stderr.String(), "small.safetensors") {
 		t.Errorf("S3-verified file marked: %q", stderr.String())
+	}
+}
+
+// Ctrl-C mid-mirror: the add flow's context is cancelled, the mirror's cancel
+// path sends the process-group kill over SSM (on a context that is not the
+// cancelled one), and km exits with an error that says to re-run.
+func TestModelsAdd_InterruptMidMirrorStopsBoxJob(t *testing.T) {
+	r := testRepo()
+	h := newModelsHarness(t, r)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.box.cancelOnPoll = cancel
+	out, err := h.runCtx(t, ctx, "", "add", "org/model", "--yes")
+	if err == nil || !strings.Contains(err.Error(), "the box job was stopped; re-run km models add to resume") {
+		t.Fatalf("err=%v\n%s", err, out)
+	}
+	kill := ""
+	for _, c := range h.box.cmds {
+		if strings.Contains(c, "kill -TERM") {
+			kill = c
+		}
+	}
+	if kill == "" || !strings.Contains(kill, "/tmp/km-mirror.AbCd1234") {
+		t.Fatalf("no process-group kill sent: %v", h.box.cmds)
+	}
+	if strings.Contains(out, "Stored org/model") || h.s3.firstIndex("copy:") >= 0 {
+		t.Fatalf("promoted after an interrupt:\n%s", out)
+	}
+}
+
+func TestModelsAdd_PrintsPromotionProgress(t *testing.T) {
+	r := testRepo()
+	h := newModelsHarness(t, r)
+	out, err := h.run(t, "", "add", "org/model", "--yes")
+	if err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	for _, w := range []string{"promoted 1/2 model-00001-of-00002.safetensors (0.0 GB)", "promoted 2/2 model-00002-of-00002.safetensors (0.0 GB)"} {
+		if !strings.Contains(out, w) {
+			t.Errorf("missing %q in\n%s", w, out)
+		}
+	}
+}
+
+func TestInterruptedAddErr(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	if got := interruptedAddErr(ctx, errors.New("x")); got.Error() != "x" {
+		t.Fatalf("live ctx rewrote: %v", got)
+	}
+	cancel()
+	if got := interruptedAddErr(ctx, context.Canceled); !strings.Contains(got.Error(), "interrupted; re-run km models add") {
+		t.Fatalf("got %v", got)
+	}
+	mi := &mirrorInterruptedError{stopped: true}
+	if got := interruptedAddErr(ctx, mi); got != error(mi) {
+		t.Fatalf("mirror error rewrapped: %v", got)
 	}
 }

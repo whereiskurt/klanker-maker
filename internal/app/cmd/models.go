@@ -10,8 +10,10 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"regexp"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -148,7 +150,13 @@ func newModelsAddCmd(cfg *config.Config) *cobra.Command {
 		Short: "Mirror a Hugging Face repo at a pinned commit into the library",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runModelsAdd(cmd, cfg, args[0], o)
+			ctx, stop := modelsSignalContext(ctxOf(cmd))
+			defer stop()
+			// After the first Ctrl-C, stop capturing signals so a second one
+			// kills km at once instead of waiting out the box-job cleanup.
+			go func() { <-ctx.Done(); stop() }()
+			cmd.SetContext(ctx)
+			return interruptedAddErr(ctx, runModelsAdd(cmd, cfg, args[0], o))
 		},
 	}
 	f := c.Flags()
@@ -159,6 +167,26 @@ func newModelsAddCmd(cfg *config.Config) *cobra.Command {
 	f.StringVar(&o.sopsFile, "sops-file", "", "SOPS file holding HF_TOKEN (default "+defaultHFSopsFile+" when present)")
 	f.BoolVar(&o.yes, "yes", false, "skip the confirmation prompt")
 	return c
+}
+
+// modelsSignalContext cancels on SIGINT/SIGTERM, so a Ctrl-C during
+// `km models add` runs the mirror's cancel path (which kills the box job)
+// instead of killing km and leaving the detached job running.
+func modelsSignalContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return signal.NotifyContext(parent, os.Interrupt, syscall.SIGTERM)
+}
+
+// interruptedAddErr rewrites the error of an add that ctx cancelled, so the
+// operator sees "interrupted ... re-run" rather than "context canceled".
+func interruptedAddErr(ctx context.Context, err error) error {
+	if err == nil || ctx.Err() == nil {
+		return err
+	}
+	var mi *mirrorInterruptedError
+	if errors.As(err, &mi) {
+		return err
+	}
+	return fmt.Errorf("interrupted; re-run km models add to resume (staged files are kept): %w", err)
 }
 
 // hfToken returns HF_TOKEN from the environment, else from the SOPS file
@@ -380,6 +408,10 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 	// 7. Promote. The manifest comes only from snap (this process's HF
 	// resolve) and smallSHA (this process's hashes), never from the box.
 	m := modellib.BuildManifest(snap, smallSHA, time.Now())
+	fmt.Fprintf(out, "Promoting %d large files into the library...\n", len(snap.Files)-nSmall)
+	store.OnPromoted = func(n, total int, path string, size int64) {
+		fmt.Fprintf(out, "promoted %d/%d %s (%s)\n", n, total, path, gb(size))
+	}
 	wrote, err := store.Promote(ctx, slug, m, o.setCurrent)
 	if err != nil {
 		return err

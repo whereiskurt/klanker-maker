@@ -108,7 +108,9 @@ mirror_one() { # n path size sha256
 // runMirrorOnBox ships script to the box over SSM (base64, run with bash since
 // RunShellScript is dash), detaches it with setsid, and polls a .rc sentinel.
 // New progress lines are written to progress.
-func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script string, progress io.Writer) error {
+// When ctx is cancelled (Ctrl-C) it kills the job's process group over SSM,
+// on a fresh bounded context, and returns a *mirrorInterruptedError.
+func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script string, progress io.Writer) (retErr error) {
 	enc := base64.StdEncoding.EncodeToString([]byte(script))
 	// One root-owned 0700 dir per run: nothing predictable under /tmp.
 	launch := fmt.Sprintf(`D=$(mktemp -d /tmp/km-mirror.XXXXXXXX) || exit 1; echo %s | base64 -d > "$D/run.sh" && echo "DIR:$D" && (KM_MIRROR_PROGRESS="$D/progress" KM_MIRROR_WORK="$D/work" setsid bash -c 'trap "rm -rf -- \"\$4\" \"\$1\"" EXIT; bash "$1" > "$2" 2>&1; echo $? > "$3"' _ "$D/run.sh" "$D/log" "$D/rc" "$D/work" </dev/null >/dev/null 2>&1 & echo $! > "$D/pid")`, enc)
@@ -131,13 +133,20 @@ func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script stri
 		// never rm -rf's the dir under a live job: on abandonment it kills the
 		// job's process group and only removes the dir once the job is gone;
 		// after a normal finish (rc written) nothing is running.
-		cctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		// Never ctx: on Ctrl-C it is already cancelled and the kill would not be sent.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 60*time.Second)
 		defer cancel()
 		cmd := fmt.Sprintf(`D=%s; p=$(cat "$D/pid" 2>/dev/null); [ -n "$p" ] && kill -TERM -- "-$p" 2>/dev/null; for i in $(seq 1 30); do [ -n "$p" ] && kill -0 "$p" 2>/dev/null || break; sleep 1; done; if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo still running; else rm -rf -- "$D"; fi`, dir)
 		if finished {
 			cmd = "rm -rf -- " + dir
 		}
-		_, _ = sendSSMAndWait(cctx, ssm, instanceID, "bash -c "+shq(cmd))
+		kout, kerr := sendSSMAndWait(cctx, ssm, instanceID, "bash -c "+shq(cmd))
+		if !finished && ctx.Err() != nil {
+			retErr = &mirrorInterruptedError{
+				instanceID: instanceID, dir: dir,
+				stopped: kerr == nil && !strings.Contains(kout, "still running"),
+			}
+		}
 	}()
 	last := ""
 	errs := 0
@@ -181,6 +190,20 @@ func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script stri
 		}
 		return nil
 	}
+}
+
+// mirrorInterruptedError is runMirrorOnBox's result when its context was
+// cancelled: stopped reports whether the box job was confirmed gone.
+type mirrorInterruptedError struct {
+	instanceID, dir string
+	stopped         bool
+}
+
+func (e *mirrorInterruptedError) Error() string {
+	if e.stopped {
+		return "interrupted; the box job was stopped; re-run km models add to resume"
+	}
+	return fmt.Sprintf("interrupted; could not confirm the box job stopped (%s on %s; kill its process group or wait for it); re-run km models add to resume", e.dir, e.instanceID)
 }
 
 var mirrorDirRE = regexp.MustCompile(`^/tmp/km-mirror\.[A-Za-z0-9]{8}$`)

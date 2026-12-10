@@ -3,6 +3,7 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -287,8 +288,9 @@ func TestRunMirror_CancelKillsJobAndDoesNotRemoveDir(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	f := &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", ""}, onGet: cancel}
 	err := runMirrorOnBox(ctx, f, "i-1", "echo hi", io.Discard)
-	if err == nil {
-		t.Fatal("want cancel error")
+	var mi *mirrorInterruptedError
+	if !errors.As(err, &mi) || !mi.stopped || !strings.Contains(err.Error(), "the box job was stopped; re-run km models add to resume") {
+		t.Fatalf("want stopped interrupt error, got %v", err)
 	}
 	last := f.cmds[len(f.cmds)-1]
 	if !strings.Contains(last, "kill -TERM") || !strings.Contains(last, "/pid") {
@@ -300,5 +302,37 @@ func TestRunMirror_CancelKillsJobAndDoesNotRemoveDir(t *testing.T) {
 	}
 	if !strings.Contains(f.cmds[0], `trap "rm -rf`) {
 		t.Fatalf("job has no self-cleanup trap: %s", f.cmds[0])
+	}
+}
+
+// The kill reports the job survived: say so rather than claiming it stopped.
+func TestRunMirror_CancelReportsJobStillRunning(t *testing.T) {
+	old := mirrorPollInterval
+	mirrorPollInterval = time.Hour
+	defer func() { mirrorPollInterval = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", "still running\n"}, onGet: cancel}
+	err := runMirrorOnBox(ctx, f, "i-1", "echo hi", io.Discard)
+	var mi *mirrorInterruptedError
+	if !errors.As(err, &mi) || mi.stopped || !strings.Contains(err.Error(), "/tmp/km-mirror.AbCd1234") || !strings.Contains(err.Error(), "re-run km models add") {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+// SIGINT cancels the add flow's context (instead of killing km outright).
+func TestModelsSignalContext_SIGINTCancels(t *testing.T) {
+	ctx, stop := modelsSignalContext(context.Background())
+	defer stop()
+	p, err := os.FindProcess(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Signal(os.Interrupt); err != nil {
+		t.Skipf("cannot signal self: %v", err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("SIGINT did not cancel the context")
 	}
 }
