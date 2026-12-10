@@ -92,6 +92,13 @@ func artifactsGrantSid(prefix, linkName string) string {
 	return prefix + "-account-link-" + linkName + "-read"
 }
 
+// modelLibraryGrantSid is the Sid of a link's statement on the model-library
+// bucket policy. Distinct from artifactsGrantSid so the two never collide, and
+// shared by register and rm so a grant is never orphaned.
+func modelLibraryGrantSid(prefix, linkName string) string {
+	return prefix + "-account-link-" + linkName + "-models-read"
+}
+
 // isS3NoSuchBucketPolicy reports whether err is S3's "this bucket has no
 // policy attached" error — the expected, non-fatal outcome of GetBucketPolicy
 // against a bucket that has never had a policy written to it.
@@ -431,6 +438,15 @@ func RunAccountRegister(cfg *config.Config, opts AccountRegisterOpts, repoRoot s
 		return fmt.Errorf("granting artifacts bucket read access: %w", err)
 	}
 
+	if libBucket := cfg.GetModelLibraryBucket(); libBucket != "" {
+		// Same read-only statement shape as the artifacts grant, on the model library.
+		if err := UpsertArtifactsReadGrant(ctx, s3API, libBucket, modelLibraryGrantSid(cfg.GetResourcePrefix(), opts.Name), link.BoxRoleARN); err != nil {
+			return fmt.Errorf("granting model library read access: %w", err)
+		}
+	} else {
+		fmt.Fprintln(out, "Model library bucket not configured (application account unset) — skipping the library read grant.")
+	}
+
 	linkCfg := config.LaunchAccountConfig{
 		AccountID:         link.AccountID,
 		LauncherRoleARN:   link.LauncherRoleARN,
@@ -633,21 +649,22 @@ func regenerateAccountLinkUnit(unitDir, moduleSource, name string, cfg *config.C
 		subnetID = link.SubnetIDs[0]
 	}
 	hcl := GenerateAccountLinkHCL(AccountLinkHCLParams{
-		Name:            name,
-		ModuleSource:    moduleSource,
-		StateBucket:     link.StateBucket,
-		StateKey:        link.StateKey,
-		LockTable:       link.LockTable,
-		Region:          link.Region,
-		ResourcePrefix:  cfg.GetResourcePrefix(),
-		TrustAccountID:  link.AccountID, // placeholder — destroy does not depend on this value's correctness
-		ExternalID:      "regenerated-for-destroy",
-		InstanceTypes:   link.InstanceTypes,
-		SubnetID:        subnetID,
-		SecurityGroupID: link.SecurityGroupID,
-		AZCount:         len(link.SubnetIDs),
-		ProvisionEFS:    link.EFSID != "",
-		NameSuffix:      linkNameSuffix(cfg.GetResourcePrefix(), name, link.LauncherRoleARN),
+		Name:                  name,
+		ModuleSource:          moduleSource,
+		StateBucket:           link.StateBucket,
+		StateKey:              link.StateKey,
+		LockTable:             link.LockTable,
+		Region:                link.Region,
+		ResourcePrefix:        cfg.GetResourcePrefix(),
+		TrustAccountID:        link.AccountID, // placeholder — destroy does not depend on this value's correctness
+		ExternalID:            "regenerated-for-destroy",
+		InstanceTypes:         link.InstanceTypes,
+		SubnetID:              subnetID,
+		SecurityGroupID:       link.SecurityGroupID,
+		AZCount:               len(link.SubnetIDs),
+		ProvisionEFS:          link.EFSID != "",
+		NameSuffix:            linkNameSuffix(cfg.GetResourcePrefix(), name, link.LauncherRoleARN),
+		ModelLibraryBucketARN: modelLibraryBucketARN(cfg),
 	})
 	if err := os.MkdirAll(unitDir, 0o700); err != nil {
 		return fmt.Errorf("creating unit directory: %w", err)
@@ -689,6 +706,9 @@ func RunAccountRm(cfg *config.Config, opts AccountRmOpts, repoRoot string, in io
 
 	fmt.Fprintf(out, "About to remove launch account link %q:\n", opts.Name)
 	fmt.Fprintf(out, "  - artifacts bucket read grant (%s)\n", artifactsGrantSid(cfg.GetResourcePrefix(), opts.Name))
+	if cfg.GetModelLibraryBucket() != "" {
+		fmt.Fprintf(out, "  - model library read grant (%s)\n", modelLibraryGrantSid(cfg.GetResourcePrefix(), opts.Name))
+	}
 	fmt.Fprintf(out, "  - external id parameter (%s)\n", link.ExternalIDSSM)
 	fmt.Fprintf(out, "  - km-config.yaml launch_accounts.%s entry\n", opts.Name)
 	if opts.TargetAWSProfile != "" {
@@ -718,6 +738,13 @@ func RunAccountRm(cfg *config.Config, opts AccountRmOpts, repoRoot string, in io
 	s3API := NewArtifactsPolicyS3Client(homeAWSCfg)
 	if err := RemoveArtifactsReadGrant(ctx, s3API, cfg.ArtifactsBucket, artifactsGrantSid(cfg.GetResourcePrefix(), opts.Name)); err != nil {
 		return fmt.Errorf("removing artifacts bucket grant: %w", err)
+	}
+
+	// 1b. Remove the model library grant (idempotent; a no-op when absent).
+	if libBucket := cfg.GetModelLibraryBucket(); libBucket != "" {
+		if err := RemoveArtifactsReadGrant(ctx, s3API, libBucket, modelLibraryGrantSid(cfg.GetResourcePrefix(), opts.Name)); err != nil {
+			return fmt.Errorf("removing model library grant: %w", err)
+		}
 	}
 
 	// 2. Delete the secure parameter (idempotent).
