@@ -83,7 +83,10 @@ module "km_operator_policy" {
 # Model library: km create HeadBuckets the library before telling a box about
 # it (an export the box cannot honour takes vLLM down). HeadBucket needs
 # s3:ListBucket on the bucket; without it every remote create would withhold the
-# library. Bucket-level only — no object access.
+# library. Bucket-level only — no object access. The resource covers this
+# install's library buckets in every region (the primary and any
+# model_library.replica_regions replica, {prefix}-models-{account}-{label}), so
+# a remote create can HeadBucket the replica its launch region selects.
 resource "aws_iam_role_policy" "model_library_head" {
   count = var.model_library_bucket != "" ? 1 : 0
   name  = "${var.resource_prefix}-create-handler-model-library"
@@ -96,7 +99,7 @@ resource "aws_iam_role_policy" "model_library_head" {
         Sid      = "ModelLibraryHeadBucket"
         Effect   = "Allow"
         Action   = ["s3:ListBucket"]
-        Resource = "arn:aws:s3:::${var.model_library_bucket}"
+        Resource = "arn:aws:s3:::${var.resource_prefix}-models-${data.aws_caller_identity.current.account_id}-*"
       }
     ]
   })

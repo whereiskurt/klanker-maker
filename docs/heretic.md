@@ -253,8 +253,13 @@ primary also fails does the box take the Hugging Face path. A linked box
 always gets the primary bucket and reads it cross-region, because its grants
 name only the primary bucket; `km create` prints an info line when it skips a
 replica for that reason. Without `replica_regions`, every launch uses the
-primary bucket. A remote create reads the key from the `km-config.yaml` that
-`km init` uploads.
+primary bucket. After editing `model_library.replica_regions`, run
+`km init --dry-run=false`: a remote create reads the key from the
+`km-config.yaml` that `km init` uploads, and checks a replica through the
+create-handler's grant, which that apply widens to every library bucket of the
+install. Until then, remote creates can disagree with local ones. An entry that
+is not an AWS region name (`use2`, `US-EAST-2`) is ignored, and `km create`
+warns about it.
 
 **`km doctor`** has three checks: bucket exists with versioning on; stale
 `incoming/` objects older than 24 hours; link grants present and read-only,
