@@ -180,6 +180,13 @@ func (s *Store) getText(ctx context.Context, key string) ([]byte, error) {
 // Promote copies every manifest file from incoming/ to models/, writes the
 // manifest, sets `current` (when setCurrent, or when the model has none), and
 // only then deletes the incoming/ objects. Any failure leaves incoming/ intact.
+//
+// Caller obligation (trust model): m must come from BuildManifest over an
+// hfhub.Snapshot the caller itself resolved from Hugging Face, with
+// smallSHA256 computed by the caller from small-file bytes it downloaded from
+// Hugging Face and checked against File.GitSHA1. Never build m from sizes,
+// hashes, or file lists a sandbox reported: Promote verifies incoming/ against
+// m, so a box-supplied manifest would let the box vouch for its own bytes.
 func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent bool) (wroteCurrent bool, err error) {
 	snap := hfhub.Snapshot{Repo: m.Repo, Commit: m.Commit}
 	for _, f := range m.Files {
