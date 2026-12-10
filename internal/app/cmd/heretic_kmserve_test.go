@@ -129,22 +129,41 @@ func newKmServeEnv(t *testing.T, bucket string) *kmServeEnv {
 	stub("sleep", "exit 0\n")
 	stub("systemctl", "case \"$1\" in is-failed) exit 1;; esac\nexit 0\n")
 	// A fake S3: s3://B/K is the file <s3>/B/K.
+	// A fake S3: s3://B/K is the file <s3>/B/K. A file <root>/aws-deny makes
+	// every call fail with AccessDenied. Error text follows the real CLI: a
+	// HEAD on a missing key or a missing bucket is a bare (404); a list on a
+	// missing bucket is NoSuchBucket; a list of an empty prefix exits 1 silently.
 	stub("aws", `S3ROOT='`+e.s3+`'
+if [ -f '`+filepath.Join(root, "aws-deny")+`' ]; then
+  echo "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied" >&2
+  exit 1
+fi
 args=()
 for a in "$@"; do case "$a" in --*) ;; *) args+=("$a");; esac; done
 loc() { local u=${1#s3://}; echo "$S3ROOT/$u"; }
+bucket() { local u=${1#s3://}; echo "$S3ROOT/${u%%/*}"; }
 case "${args[0]} ${args[1]}" in
   "s3 cp")
     f=$(loc "${args[2]}")
     if [ ! -f "$f" ]; then
-      echo "fatal error: An error occurred (404) when calling the HeadObject operation: Key \"${args[2]}\" does not exist" >&2
+      if [ -d "$(bucket "${args[2]}")" ]; then
+        echo "fatal error: An error occurred (404) when calling the HeadObject operation: Key \"${args[2]}\" does not exist" >&2
+      else
+        echo "fatal error: An error occurred (404) when calling the HeadObject operation: Not Found" >&2
+      fi
       exit 1
     fi
     if [ "${args[3]}" = - ]; then cat "$f"; else cp "$f" "${args[3]}"; fi ;;
   "s3 ls")
+    if [ ! -d "$(bucket "${args[2]}")" ]; then
+      echo "An error occurred (NoSuchBucket) when calling the ListObjectsV2 operation: The specified bucket does not exist" >&2
+      exit 254
+    fi
     d=$(loc "${args[2]}")
-    for x in "$d"*/; do [ -d "$x" ] && printf '                           PRE %s/\n' "$(basename "$x")"; done
-    exit 0 ;;
+    n=0
+    for x in "$d"*/; do [ -d "$x" ] && { printf '                           PRE %s/\n' "$(basename "$x")"; n=1; }; done
+    for x in "$d"*; do [ -f "$x" ] && { printf '2026-12-09 00:00:00 1 %s\n' "$(basename "$x")"; n=1; }; done
+    [ "$n" = 1 ] || exit 1 ;;
   *) echo "aws stub: unsupported $*" >&2; exit 2 ;;
 esac
 `)
@@ -318,6 +337,7 @@ func TestKmServe_LibraryMissFallsBackToHF(t *testing.T) {
 
 	t.Run("owner/name miss falls back with one hint line", func(t *testing.T) {
 		e := newKmServeEnv(t, "libbkt")
+		e.putLibraryModel("libbkt", "someone--else", "c0ffee12", "someone/else", libModelFiles())
 		out, errOut, err := e.run("owner/name")
 		if err != nil {
 			t.Fatalf("km-serve: %v\n%s\n%s", err, out, errOut)
@@ -332,6 +352,7 @@ func TestKmServe_LibraryMissFallsBackToHF(t *testing.T) {
 
 	t.Run("bare slug miss is an error", func(t *testing.T) {
 		e := newKmServeEnv(t, "libbkt")
+		e.putLibraryModel("libbkt", "someone--else", "c0ffee12", "someone/else", libModelFiles())
 		out, errOut, err := e.run("nosuch--model")
 		if err == nil {
 			t.Fatalf("expected an error\n%s\n%s", out, errOut)
@@ -382,6 +403,14 @@ func TestKmServe_LibraryListing(t *testing.T) {
 		}
 	}
 
+	e3 := newKmServeEnv(t, "libbkt")
+	if err := os.MkdirAll(filepath.Join(e3.s3, "libbkt"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, errOut, err := e3.run("--library"); err != nil || !strings.Contains(out, "The model library is empty") {
+		t.Errorf("empty library (err=%v):\n%s\n%s", err, out, errOut)
+	}
+
 	e2 := newKmServeEnv(t, "")
 	if _, errOut, err := e2.run("--library"); err == nil || !strings.Contains(errOut, "KM_MODEL_LIBRARY_BUCKET") {
 		t.Errorf("--library without a bucket should fail naming KM_MODEL_LIBRARY_BUCKET (err=%v):\n%s", err, errOut)
@@ -417,5 +446,115 @@ func TestKmServe_StaticDefaultMatchesBuildEnv(t *testing.T) {
 	}
 	if string(got) != static {
 		t.Errorf("static default drifted from build_env.\nstep 8:\n%s\nbuild_env:\n%s", static, got)
+	}
+}
+
+func TestKmServe_LibraryReadErrorFailsClosed(t *testing.T) {
+	for _, arg := range []string{"owner/name", "owner--name"} {
+		t.Run(arg, func(t *testing.T) {
+			e := newKmServeEnv(t, "libbkt")
+			e.putLibraryModel("libbkt", "owner--name", "c0ffee12", "owner/name", libModelFiles())
+			e.write(filepath.Join(e.root, "aws-deny"), "", 0o644)
+			out, errOut, err := e.run(arg)
+			if err == nil {
+				t.Fatalf("a library read error must fail\n%s\n%s", out, errOut)
+			}
+			if !strings.Contains(errOut, "AccessDenied") || !strings.Contains(errOut, "--hf") {
+				t.Errorf("error should name the S3 error and the --hf bypass:\n%s", errOut)
+			}
+			if strings.Contains(errOut, "not in the model library") {
+				t.Errorf("a read error is not a miss:\n%s", errOut)
+			}
+			if c := e.calls(); strings.Contains(c, "hf ") || strings.Contains(c, "systemctl") {
+				t.Errorf("must not fall back to HF or touch vLLM:\n%s", c)
+			}
+		})
+	}
+}
+
+func TestKmServe_HFFlagBypassesLibrary(t *testing.T) {
+	e := newKmServeEnv(t, "libbkt")
+	e.putLibraryModel("libbkt", "owner--name", "c0ffee12", "owner/name", libModelFiles())
+	e.write(filepath.Join(e.root, "aws-deny"), "", 0o644) // the library is unreadable
+	out, errOut, err := e.run("owner/name", "--hf")
+	if err != nil {
+		t.Fatalf("km-serve owner/name --hf: %v\n%s\n%s", err, out, errOut)
+	}
+	c := e.calls()
+	if strings.Contains(c, "aws ") {
+		t.Errorf("--hf must not touch the library:\n%s", c)
+	}
+	if !strings.Contains(c, "hf download owner/name") {
+		t.Errorf("HF CLI not invoked:\n%s", c)
+	}
+	if strings.Contains(out+errOut, "model library") {
+		t.Errorf("--hf printed library text:\n%s\n%s", out, errOut)
+	}
+	env, _ := os.ReadFile(e.envFile)
+	if !strings.Contains(string(env), "KM_SERVE_HF=1\n") {
+		t.Errorf("--hf must be remembered for vllm.service's fetch:\n%s", env)
+	}
+	// vllm.service's ExecStartPre keeps bypassing the library.
+	if out, errOut, err := e.run("fetch"); err != nil {
+		t.Fatalf("km-serve fetch after --hf: %v\n%s\n%s", err, out, errOut)
+	}
+	if strings.Contains(e.calls(), "aws ") {
+		t.Errorf("fetch after --hf touched the library:\n%s", e.calls())
+	}
+	if _, errOut, err := e.run("owner--name", "--hf"); err == nil || !strings.Contains(errOut, "--hf needs an owner/name") {
+		t.Errorf("--hf with a bare slug should fail (err=%v):\n%s", err, errOut)
+	}
+}
+
+func TestKmServe_NoSuchBucketIsAnError(t *testing.T) {
+	e := newKmServeEnv(t, "wrong-bucket") // no such bucket in the fake S3
+	out, errOut, err := e.run("owner/name")
+	if err == nil {
+		t.Fatalf("a missing bucket must fail\n%s\n%s", out, errOut)
+	}
+	if !strings.Contains(errOut, "NoSuchBucket") {
+		t.Errorf("error should name NoSuchBucket:\n%s", errOut)
+	}
+	if strings.Contains(errOut, "not in the model library") {
+		t.Errorf("a missing bucket is not a miss:\n%s", errOut)
+	}
+	if c := e.calls(); strings.Contains(c, "hf ") || strings.Contains(c, "systemctl") {
+		t.Errorf("must not fall back to HF or touch vLLM:\n%s", c)
+	}
+}
+
+func TestKmServe_LibraryRemovesFilesNotInManifest(t *testing.T) {
+	e := newKmServeEnv(t, "libbkt")
+	e.putLibraryModel("libbkt", "owner--name", "c0ffee12", "owner/name", libModelFiles()[:2]) // no chat template
+	dir := filepath.Join(e.hfRoot, "models", "owner--name")
+	e.write(filepath.Join(dir, "chat_template.jinja"), "stale", 0o644)
+	e.write(filepath.Join(dir, "model-00002-of-00002.safetensors"), "stale shard", 0o644)
+	e.write(filepath.Join(dir, ".cache", "huggingface", "x.lock"), "", 0o644)
+	if out, errOut, err := e.run("owner/name"); err != nil {
+		t.Fatalf("km-serve: %v\n%s\n%s", err, out, errOut)
+	}
+	for _, gone := range []string{"chat_template.jinja", "model-00002-of-00002.safetensors"} {
+		if _, err := os.Stat(filepath.Join(dir, gone)); err == nil {
+			t.Errorf("%s is not in the manifest and should have been removed", gone)
+		}
+	}
+	for _, kept := range []string{"config.json", "model.safetensors", "km-manifest.json", ".cache/huggingface/x.lock"} {
+		if _, err := os.Stat(filepath.Join(dir, kept)); err != nil {
+			t.Errorf("%s should be kept: %v", kept, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(e.hfRoot, "km-templates", "owner--name.jinja")); err == nil {
+		t.Errorf("the stale template must not be served")
+	}
+}
+
+func TestKmServe_BadBareSlugRejectedBeforeS3(t *testing.T) {
+	for _, arg := range []string{".", "..", "a b", "x;y"} {
+		e := newKmServeEnv(t, "libbkt")
+		if _, errOut, err := e.run(arg); err == nil {
+			t.Errorf("%q should be rejected", arg)
+		} else if strings.Contains(e.calls(), "aws ") {
+			t.Errorf("%q reached S3:\n%s\n%s", arg, e.calls(), errOut)
+		}
 	}
 }
