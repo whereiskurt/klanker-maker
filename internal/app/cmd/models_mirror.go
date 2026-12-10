@@ -68,23 +68,26 @@ fi
 WORK="${KM_MIRROR_WORK:-$(mktemp -d /tmp/km-mirror.XXXXXXXX)}"
 mkdir -p "$WORK" && chmod 700 "$WORK" || { echo "cannot create $WORK" >&2; exit 1; }
 PROGRESS="${KM_MIRROR_PROGRESS:-$WORK/progress}"
-# DL is sandbox-owned: hf runs as sandbox and never writes anywhere else.
+# DL is sandbox-owned and created by the sandbox user itself: root never
+# mkdir/chown/rm/cp's anything under it, and reads files only through runuser.
 DL="${KM_MIRROR_TMP:-/data/heretic/mirror-tmp/$SLUG}"
-mkdir -p "$DL" && chown sandbox "$DL" || { echo "cannot prepare $DL" >&2; exit 1; }
+runuser -u sandbox -- mkdir -p "$DL" || { echo "cannot prepare $DL" >&2; exit 1; }
 : > "$PROGRESS"
 fail() { echo "mirror failed: $1: $2" >&2; exit 1; }
 mirror_one() { # n path size sha256
-  local n="$1" path="$2" size="$3" want="$4" file got key blob real base
+  local n="$1" path="$2" size="$3" want="$4" got blob key have
   echo "$n/$TOTAL $path" > "$PROGRESS"
-  file="$DL/$path"
+  case "$path" in -*) fail "$path" "path starts with '-'";; esac
   blob="$WORK/blob"
   key="incoming/$SLUG/$COMMIT/$path"
-  runuser -u sandbox -- env HF_HOME="$DL/.hf-home" "${PREFIX[@]}" "$HF" download "$REPO" -- "$path" --revision "$COMMIT" --local-dir "$DL" || fail "$path" "download"
-  if [ ! -f "$file" ] || [ -L "$file" ]; then rm -rf "$file"; fail "$path" "downloaded path is not a regular file"; fi
-  real=$(realpath "$file"); base=$(realpath "$DL")
-  case "$real" in "$base"/*) ;; *) rm -rf "$file"; fail "$path" "downloaded path escapes download dir";; esac
-  cp -- "$real" "$blob" || { rm -f "$blob" "$file"; fail "$path" "copy"; }
-  rm -f "$file"
+  runuser -u sandbox -- env HF_HOME="$DL/.hf-home" "${PREFIX[@]}" "$HF" download --revision "$COMMIT" --local-dir "$DL" "$REPO" "$path" || fail "$path" "download"
+  # Read through the sandbox's own privileges into a fresh file in root's private dir,
+  # bounded to size+1 bytes (a FIFO or /dev/zero swap cannot hang or fill the disk).
+  rm -f "$blob"
+  ( set -C; runuser -u sandbox -- cat -- "$DL/$path" | head -c $((size+1)) > "$blob" ) 2>/dev/null
+  have=$(wc -c < "$blob" 2>/dev/null | tr -d ' ')
+  runuser -u sandbox -- rm -f -- "$DL/$path"
+  [ "$have" = "$size" ] || { rm -f "$blob"; fail "$path" "size mismatch (read ${have:-0} bytes, want $size)"; }
   got=$(sha256sum "$blob" | awk '{print $1}')
   [ "$got" = "$want" ] || { rm -f "$blob"; fail "$path" "sha256 mismatch (got $got want $want)"; }
   if [ "$size" -le ` + strconv.FormatInt(modellib.SinglePartLimit, 10) + ` ]; then
@@ -98,7 +101,7 @@ mirror_one() { # n path size sha256
 	for i, f := range todo {
 		fmt.Fprintf(&b, "mirror_one %d %s %d %s\n", i+1, shq(f.Path), f.Size, shq(f.SHA256))
 	}
-	b.WriteString("echo \"$TOTAL/$TOTAL done\" > \"$PROGRESS\"\nrm -rf \"$DL\"\nexit 0\n")
+	b.WriteString("echo \"$TOTAL/$TOTAL done\" > \"$PROGRESS\"\nrunuser -u sandbox -- rm -rf -- \"$DL\"\nexit 0\n")
 	return b.String()
 }
 
@@ -108,7 +111,7 @@ mirror_one() { # n path size sha256
 func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script string, progress io.Writer) error {
 	enc := base64.StdEncoding.EncodeToString([]byte(script))
 	// One root-owned 0700 dir per run: nothing predictable under /tmp.
-	launch := fmt.Sprintf(`D=$(mktemp -d /tmp/km-mirror.XXXXXXXX) || exit 1; echo %s | base64 -d > "$D/run.sh" && echo "DIR:$D" && (KM_MIRROR_PROGRESS="$D/progress" KM_MIRROR_WORK="$D/work" setsid bash -c 'bash "$1" > "$2" 2>&1; echo $? > "$3"' _ "$D/run.sh" "$D/log" "$D/rc" </dev/null >/dev/null 2>&1 &)`, enc)
+	launch := fmt.Sprintf(`D=$(mktemp -d /tmp/km-mirror.XXXXXXXX) || exit 1; echo %s | base64 -d > "$D/run.sh" && echo "DIR:$D" && (KM_MIRROR_PROGRESS="$D/progress" KM_MIRROR_WORK="$D/work" setsid bash -c 'trap "rm -rf -- \"\$4\" \"\$1\"" EXIT; bash "$1" > "$2" 2>&1; echo $? > "$3"' _ "$D/run.sh" "$D/log" "$D/rc" "$D/work" </dev/null >/dev/null 2>&1 & echo $! > "$D/pid")`, enc)
 	out, err := sendSSMAndWait(ctx, ssm, instanceID, "bash -c "+shq(launch))
 	if err != nil {
 		return fmt.Errorf("start mirror on box: %w", err)
@@ -122,11 +125,19 @@ func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script stri
 	if !mirrorDirRE.MatchString(dir) {
 		return fmt.Errorf("start mirror on box: unexpected run dir %q", dir)
 	}
+	finished := false
 	defer func() {
-		// best effort, on a fresh context so a cancelled run still cleans up
-		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// The job removes its own work files via its EXIT trap. The operator
+		// never rm -rf's the dir under a live job: on abandonment it kills the
+		// job's process group and only removes the dir once the job is gone;
+		// after a normal finish (rc written) nothing is running.
+		cctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		_, _ = sendSSMAndWait(cctx, ssm, instanceID, "rm -rf "+dir)
+		cmd := fmt.Sprintf(`D=%s; p=$(cat "$D/pid" 2>/dev/null); [ -n "$p" ] && kill -TERM -- "-$p" 2>/dev/null; for i in $(seq 1 30); do [ -n "$p" ] && kill -0 "$p" 2>/dev/null || break; sleep 1; done; if [ -n "$p" ] && kill -0 "$p" 2>/dev/null; then echo still running; else rm -rf -- "$D"; fi`, dir)
+		if finished {
+			cmd = "rm -rf -- " + dir
+		}
+		_, _ = sendSSMAndWait(cctx, ssm, instanceID, "bash -c "+shq(cmd))
 	}()
 	last := ""
 	errs := 0
@@ -164,6 +175,7 @@ func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script stri
 		if code == "" {
 			continue
 		}
+		finished = true
 		if code != "0" {
 			return fmt.Errorf("mirror on box exited %s: %s", code, strings.Join(logLines, "; "))
 		}

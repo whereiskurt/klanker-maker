@@ -3,11 +3,13 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
@@ -81,12 +83,36 @@ func TestMirrorScript_SinglePartUnder5GiB(t *testing.T) {
 	}
 }
 
+const hfOK = `[ "$1" = download ] && [ "$2" = --revision ] && [ "$4" = --local-dir ] || { echo "hf: options must precede positionals: $*" >&2; exit 9; }
+mkdir -p "$(dirname "$5/$7")"; echo payload > "$5/$7"`
+
 func TestMirrorScript_RunsUnderBash(t *testing.T) {
-	runMirrorStubbed(t, `mkdir -p "$(dirname "$8/$4")"; echo payload > "$8/$4"`, false)
+	runMirrorStubbed(t, hfOK, false, 8)
 }
 
+// a symlink to something the sandbox cannot read: the sandbox-privileged cat fails
 func TestMirrorScript_RefusesSymlinkDownload(t *testing.T) {
-	runMirrorStubbed(t, `mkdir -p "$8/sub"; ln -s /etc/hostname "$8/$4"`, true)
+	runMirrorStubbed(t, `mkdir -p "$5/sub"; ln -s /nonexistent/root-only "$5/$7"`, true, 8)
+}
+
+func TestMirrorScript_SizeMismatchFails(t *testing.T) {
+	runMirrorStubbed(t, `mkdir -p "$(dirname "$5/$7")"; head -c 64 /dev/zero > "$5/$7"`, true, 8)
+}
+
+func TestMirrorScript_RejectsDashPath(t *testing.T) {
+	script := renderMirrorScript("bkt", "s", snapOf(hfhub.File{Path: "-evil", Size: 1, LFS: true, SHA256: "x"}), nil)
+	dir := t.TempDir()
+	os.WriteFile(filepath.Join(dir, "hf"), []byte("#!/bin/bash\necho CALLED >> "+filepath.Join(dir, "c")+"\n"), 0o755)
+	os.WriteFile(filepath.Join(dir, "runuser"), []byte("#!/bin/bash\nshift 3; exec \"$@\"\n"), 0o755)
+	c := exec.Command("bash", "-c", script)
+	c.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "KM_HF_BIN="+filepath.Join(dir, "hf"), "KM_MIRROR_WORK="+filepath.Join(dir, "w"), "KM_MIRROR_TMP="+filepath.Join(dir, "dl"))
+	out, err := c.CombinedOutput()
+	if err == nil || !strings.Contains(string(out), "-evil") {
+		t.Fatalf("err=%v out=%s", err, out)
+	}
+	if _, e := os.Stat(filepath.Join(dir, "c")); e == nil {
+		t.Fatal("hf was called")
+	}
 }
 
 func TestMirrorScript_NoHFCLI(t *testing.T) {
@@ -100,7 +126,7 @@ func TestMirrorScript_NoHFCLI(t *testing.T) {
 	}
 }
 
-func runMirrorStubbed(t *testing.T, hfBody string, wantSymlinkRefusal bool) {
+func runMirrorStubbed(t *testing.T, hfBody string, wantSymlinkRefusal bool, size int64) {
 	t.Helper()
 	if _, err := exec.LookPath("bash"); err != nil {
 		t.Skip("no bash")
@@ -120,16 +146,14 @@ func runMirrorStubbed(t *testing.T, hfBody string, wantSymlinkRefusal bool) {
 `+hfBody)
 	stub("runuser", `echo "runuser $*" >> `+calls+`
 shift 3; exec "$@"`)
-	stub("chown", `exit 0`)
 	stub("sha256sum", `echo "deadbeef  $1"`)
 	stub("aws", `echo "aws $*" >> `+calls)
-	stub("realpath", `python3 -c 'import os,sys;print(os.path.realpath(sys.argv[1]))' "$1"`)
 	stub("km-env", `[ "$1" = list ] && echo HF_TOKEN && exit 0
 echo "km-env $*" >> `+calls+`
 shift 3; exec "$@"`)
 	progress := filepath.Join(dir, "p")
 	tmp := filepath.Join(dir, "tmp")
-	snap := snapOf(hfhub.File{Path: "sub/w.safetensors", Size: 8, LFS: true, SHA256: "deadbeef"})
+	snap := snapOf(hfhub.File{Path: "sub/w.safetensors", Size: size, LFS: true, SHA256: "deadbeef"})
 	script := renderMirrorScript("bkt", "org--model", snap, nil)
 	run := func(s string) (string, error) {
 		c := exec.Command("bash", "-c", s)
@@ -150,7 +174,7 @@ shift 3; exec "$@"`)
 	}
 	b, _ := os.ReadFile(calls)
 	log := string(b)
-	for _, w := range []string{"runuser -u sandbox", "-- sub/w.safetensors --revision " + mCommit, "home=" + tmp + "/.hf-home", "km-env exec --only HF_TOKEN", "--bucket bkt", "--key incoming/org--model/" + mCommit + "/sub/w.safetensors", "--checksum-algorithm SHA256"} {
+	for _, w := range []string{"runuser -u sandbox", "--revision " + mCommit + " --local-dir " + tmp + " org/model sub/w.safetensors", "home=" + tmp + "/.hf-home", "km-env exec --only HF_TOKEN", "--bucket bkt", "--key incoming/org--model/" + mCommit + "/sub/w.safetensors", "--checksum-algorithm SHA256"} {
 		if !strings.Contains(log, w) {
 			t.Errorf("missing %q in\n%s", w, log)
 		}
@@ -207,9 +231,10 @@ func TestPickMirrorBox(t *testing.T) {
 }
 
 type mirrorFakeSSM struct {
-	cmds []string
-	out  []string // stdout for successive commands
-	n    int
+	cmds  []string
+	out   []string // stdout for successive commands
+	n     int
+	onGet func()
 }
 
 func (f *mirrorFakeSSM) SendCommand(_ context.Context, in *ssm.SendCommandInput, _ ...func(*ssm.Options)) (*ssm.SendCommandOutput, error) {
@@ -219,6 +244,9 @@ func (f *mirrorFakeSSM) SendCommand(_ context.Context, in *ssm.SendCommandInput,
 func (f *mirrorFakeSSM) GetCommandInvocation(_ context.Context, _ *ssm.GetCommandInvocationInput, _ ...func(*ssm.Options)) (*ssm.GetCommandInvocationOutput, error) {
 	o := f.out[f.n]
 	f.n++
+	if f.onGet != nil && f.n == 1 {
+		f.onGet()
+	}
 	return &ssm.GetCommandInvocationOutput{Status: ssmtypes.CommandInvocationStatusSuccess, StandardOutputContent: awssdk.String(o)}, nil
 }
 
@@ -237,7 +265,7 @@ func TestRunMirrorOnBox(t *testing.T) {
 	if !strings.Contains(f.cmds[0], "mktemp -d /tmp/km-mirror.") || !strings.Contains(f.cmds[0], "setsid") || strings.Contains(f.cmds[1], "ls ") || !strings.Contains(f.cmds[1], "/tmp/km-mirror.AbCd1234") {
 		t.Fatal(f.cmds[0])
 	}
-	if last := f.cmds[len(f.cmds)-1]; !strings.Contains(last, "rm -rf /tmp/km-mirror.AbCd1234") {
+	if last := f.cmds[len(f.cmds)-1]; !strings.Contains(last, "rm -rf -- /tmp/km-mirror.AbCd1234") {
 		t.Fatalf("no cleanup: %s", last)
 	}
 	f = &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", "RC:1\nLOG:mirror failed: w.bin: upload\n", ""}}
@@ -249,5 +277,28 @@ func TestRunMirrorOnBox(t *testing.T) {
 	err = runMirrorOnBox(context.Background(), f, "i-1", "echo hi", &w)
 	if err == nil || !strings.Contains(err.Error(), "use a gpu-heretic box") {
 		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestRunMirror_CancelKillsJobAndDoesNotRemoveDir(t *testing.T) {
+	old := mirrorPollInterval
+	mirrorPollInterval = time.Hour
+	defer func() { mirrorPollInterval = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", ""}, onGet: cancel}
+	err := runMirrorOnBox(ctx, f, "i-1", "echo hi", io.Discard)
+	if err == nil {
+		t.Fatal("want cancel error")
+	}
+	last := f.cmds[len(f.cmds)-1]
+	if !strings.Contains(last, "kill -TERM") || !strings.Contains(last, "/pid") {
+		t.Fatalf("no kill: %s", last)
+	}
+	// the dir is removed only after the job is confirmed gone, never unconditionally
+	if !strings.Contains(last, "kill -0") || strings.HasPrefix(last, "bash -c 'rm -rf") {
+		t.Fatalf("unconditional rm: %s", last)
+	}
+	if !strings.Contains(f.cmds[0], `trap "rm -rf`) {
+		t.Fatalf("job has no self-cleanup trap: %s", f.cmds[0])
 	}
 }
