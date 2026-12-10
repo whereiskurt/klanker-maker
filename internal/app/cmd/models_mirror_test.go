@@ -79,6 +79,17 @@ func TestMirrorScript_SinglePartUnder5GiB(t *testing.T) {
 	if !strings.Contains(s, "s3api put-object") || !strings.Contains(s, "aws s3 cp") || !strings.Contains(s, "-le 5368709120") {
 		t.Fatal(s)
 	}
+	// the multipart cp must not write its progress meter into the job log
+	if !strings.Contains(s, `aws s3 cp "$blob" "s3://$BUCKET/$key" --checksum-algorithm SHA256 --no-progress --only-show-errors`) {
+		t.Fatalf("s3 cp is not quiet:\n%s", s)
+	}
+	for _, ln := range strings.Split(s, "\n") {
+		if strings.Contains(ln, "aws s3 cp") || strings.Contains(ln, "aws s3 sync") {
+			if !strings.Contains(ln, "--no-progress") || !strings.Contains(ln, "--only-show-errors") {
+				t.Fatalf("noisy s3 transfer: %s", ln)
+			}
+		}
+	}
 	if !strings.Contains(s, "mirror_one 1 'small.bin' 4294967296") || !strings.Contains(s, "mirror_one 2 'big.bin' 6442450944") {
 		t.Fatal(s)
 	}

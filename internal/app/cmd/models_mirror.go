@@ -93,7 +93,8 @@ mirror_one() { # n path size sha256
   if [ "$size" -le ` + strconv.FormatInt(modellib.SinglePartLimit, 10) + ` ]; then
     aws s3api put-object --bucket "$BUCKET" --key "$key" --body "$blob" --checksum-algorithm SHA256 >/dev/null || { rm -f "$blob"; fail "$path" "upload"; }
   else
-    aws s3 cp "$blob" "s3://$BUCKET/$key" --checksum-algorithm SHA256 || { rm -f "$blob"; fail "$path" "upload"; }
+    # No progress meter: it floods the job log the operator's poll tails.
+    aws s3 cp "$blob" "s3://$BUCKET/$key" --checksum-algorithm SHA256 --no-progress --only-show-errors || { rm -f "$blob"; fail "$path" "upload"; }
   fi
   rm -f "$blob"
 }
