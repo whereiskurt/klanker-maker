@@ -77,4 +77,19 @@ resource "aws_s3_bucket_lifecycle_configuration" "models" {
       days_after_initiation = 7
     }
   }
+
+  # incoming/ is a staging area (box-writable). An add promotes and empties it
+  # within hours; anything a week old is a failed add or a box writing junk.
+  rule {
+    id     = "expire-stale-incoming"
+    status = "Enabled"
+
+    filter {
+      prefix = "incoming/"
+    }
+
+    expiration {
+      days = 7
+    }
+  }
 }

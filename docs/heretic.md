@@ -193,8 +193,8 @@ A 55.6 GB BF16 model like this one needs FP8 applied at load time to fit one
 L40S, and it may not fit.
 
 **Bucket.** `{prefix}-models-{application-account}-{region-label}` (this
-install: `km-models-052251888500-use1`). Versioned, 30-day noncurrent expiry,
-created only in the primary region, and never deleted by `km uninit`, which
+install: `km-models-<account>-use1`). Versioned, 30-day noncurrent expiry,
+staged `incoming/` objects expire after 7 days, created only in the primary region, and never deleted by `km uninit`, which
 prints how to delete it deliberately.
 
 **Trust model.** Boxes download weights and stage them in `incoming/` but
@@ -205,27 +205,45 @@ tokenizer, chat template) are fetched and checked by the laptop and written
 straight to `models/`, and the box re-hashes every file against the manifest
 before vLLM starts.
 
-**No size limit.** Files over 5 GiB are uploaded multipart, copied with
-`UploadPartCopy`, and fully hashed on the box at serve time.
+**No size limit.** Files over 5 GiB are uploaded multipart and copied with
+`UploadPartCopy`. S3 keeps no full-object checksum for them, so promotion
+verifies them by size only; the full sha256 check happens only in `km-serve`
+on the box, at serve time. `km models show` marks these files.
 
 **`current`.** The first add of a model sets it. Adding a newer commit later
 stores it without switching; `--set-current` or `km models use` switches.
-`--name` becomes the library slug.
+`--name` becomes the library slug, and the box serves it by that name
+(`km-serve <name>`); a name already holding a different repo is refused.
+Re-adding a commit that is already stored does no mirroring (it only applies
+`--set-current`). A staged object that fails verification is deleted and
+re-mirrored on the next add.
 
 **Mirroring.** The box that mirrors (`--on`) must be a running home-account
 `gpu-heretic` box, since it needs `/data/heretic/hfcli`. Boxes launched into a
 capacity link can read the library but not mirror.
 
 **Capacity links.** Linked boxes read the library through
-`gpu-launcher-account` v1.2.0. An existing link picks it up with
-`km account add <link> ... --force` followed by `km account register <link>`.
+`gpu-launcher-account` v1.2.0, which the link records
+(`launch_accounts.<link>.gpu_launcher_module_version`). An existing link picks
+it up with `km account add <link> ... --force` followed by
+`km account register <link>`.
+
+**When a box is told about the library.** `km create` exports
+`KM_MODEL_LIBRARY_BUCKET` to the box only when the box can read it: the bucket
+exists (a HeadBucket at create time) and, for a linked launch, the link records
+v1.2.0 or later. Otherwise the box behaves exactly as it did before the library
+(Hugging Face downloads), and `km create` prints why.
 
 **`km doctor`** has three checks: bucket exists with versioning on; stale
-`incoming/` objects older than 24 hours; link grants present and read-only.
+`incoming/` objects older than 24 hours; link grants present and read-only,
+with each link on `gpu-launcher-account` v1.2.0 or later.
 
 **Deploy.** `make build`, `make build-lambdas`, `km init --dry-run=false`, then
-`km account register <link>` for every link (after every `km init`). Existing
-sandboxes gain library access only when recreated.
+`km account register <link>` once per link, after the bucket exists. The
+library bucket policy is written only by `km account register` (no Terraform
+module owns it, so `km init` never resets it); re-run register after
+re-enrolling a link. Existing sandboxes gain library access only when
+recreated.
 
 ## Reading `km-refusal-test`
 

@@ -26,12 +26,39 @@ func TestModelLibraryModule_BucketHardening(t *testing.T) {
 		"ignore_public_acls      = true",
 		"restrict_public_buckets = true",
 		"noncurrent_days = 30",
+		`id     = "expire-stale-incoming"`,
+		`prefix = "incoming/"`,
 		`sse_algorithm = "AES256"`,
 		"count",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("main.tf missing %q", want)
 		}
+	}
+}
+
+// The stale-incoming rule expires CURRENT versions under incoming/ only.
+func TestModelLibraryModule_IncomingExpiresAfterSevenDays(t *testing.T) {
+	b, err := os.ReadFile(filepath.Join("..", "..", "..", "infra", "modules", "model-library", "v1.0.0", "main.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	i := strings.Index(src, `id     = "expire-stale-incoming"`)
+	if i < 0 {
+		t.Fatal("expire-stale-incoming rule missing")
+	}
+	rule := src[i:]
+	if j := strings.Index(rule, "\n  rule {"); j >= 0 {
+		rule = rule[:j]
+	}
+	for _, want := range []string{`prefix = "incoming/"`, "expiration {", "days = 7"} {
+		if !strings.Contains(rule, want) {
+			t.Errorf("expire-stale-incoming rule missing %q:\n%s", want, rule)
+		}
+	}
+	if strings.Contains(rule, "noncurrent") {
+		t.Error("expire-stale-incoming must expire current versions, not noncurrent")
 	}
 }
 

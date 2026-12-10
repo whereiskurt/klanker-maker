@@ -382,7 +382,9 @@ spec:
               [ "$rc" -ne 1 ] || return 1
               if [ -n "$LIB_BUCKET" ] && [ "$hf" != 1 ]; then
                 case "$src" in
-                  */*) echo "km-serve: not in the model library; add it with: km models add $src" >&2 ;;
+                  */*)
+                    echo "km-serve: not in the model library; add it with: km models add $src" >&2
+                    echo "km-serve: (a model added with --name is served by that name: km-serve <name>; see km-serve --library)" >&2 ;;
                   *)
                     echo "km-serve: $src is not in the model library (s3://$LIB_BUCKET); see km-serve --library" >&2
                     return 1 ;;

@@ -345,6 +345,9 @@ func TestKmServe_LibraryMissFallsBackToHF(t *testing.T) {
 		if n := strings.Count(out+errOut, hint); n != 1 {
 			t.Errorf("hint printed %d times, want 1:\nstdout:%s\nstderr:%s", n, out, errOut)
 		}
+		if !strings.Contains(errOut, "a model added with --name is served by that name: km-serve <name>") {
+			t.Errorf("miss hint should mention --name models:\n%s", errOut)
+		}
 		if !strings.Contains(e.calls(), "hf download owner/name") {
 			t.Errorf("HF CLI not invoked:\n%s", e.calls())
 		}
