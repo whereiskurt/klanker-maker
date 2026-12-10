@@ -14,6 +14,7 @@ import (
 // new CLI call in userdata.go forces someone to decide its grant.
 var cliActionMap = map[string][]string{
 	"s3 cp":                         {"s3:GetObject", "s3:PutObject"}, // direction is not knowable from text; both must be granted somewhere
+	"s3api put-object":              {"s3:PutObject"},                 // models_mirror.go single-part staging upload to <library>/incoming/*
 	"s3 ls":                         {"s3:ListBucket"},
 	"s3 rm":                         {"s3:DeleteObject"},
 	"s3 sync":                       {"s3:GetObject", "s3:ListBucket"},
