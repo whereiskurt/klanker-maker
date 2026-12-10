@@ -916,8 +916,7 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 	// is chosen by launch region (replica_regions); the region is resolved
 	// here without its warning, which Step 6 prints.
 	libRegion, _ := resolveLaunchRegion(resolvedProfile.Spec.Runtime.Region, launchTarget)
-	libBucket, libBucketRegion := modelLibraryBucketForLaunch(cfg, libRegion, launchTarget, os.Stderr)
-	applyModelLibraryExport(ctx, libBucket, modelLibraryHeaderIn(awsCfg, libBucketRegion), launchTarget, os.Stderr)
+	applyModelLibraryExportForLaunch(ctx, cfg, libRegion, launchTarget, awsCfg, os.Stderr)
 	if cfg.Route53ZoneID != "" {
 		os.Setenv("KM_ROUTE53_ZONE_ID", cfg.Route53ZoneID)
 	}
@@ -3048,8 +3047,7 @@ func runCreateRemote(cfg *config.Config, profilePath string, onDemand bool, noBe
 
 	// Model library: same decision as the local path (the create-handler re-runs
 	// it), so this compile and the remote one agree.
-	libBucket, libBucketRegion := modelLibraryBucketForLaunch(cfg, region, launchTarget, os.Stderr)
-	applyModelLibraryExport(ctx, libBucket, modelLibraryHeaderIn(awsCfg, libBucketRegion), launchTarget, os.Stderr)
+	applyModelLibraryExportForLaunch(ctx, cfg, region, launchTarget, awsCfg, os.Stderr)
 
 	// Step 7: Compile profile into artifacts
 	artifacts, err := compiler.Compile(resolvedProfile, sandboxID, onDemand, network, remoteAmiBDMDevices)

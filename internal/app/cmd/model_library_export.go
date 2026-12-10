@@ -106,6 +106,30 @@ func modelLibraryBucketForLaunch(cfg *config.Config, region string, target *Laun
 	return primary, ""
 }
 
+// applyModelLibraryExportForLaunch is the create-time entry point: it picks the
+// bucket for the launch region (modelLibraryBucketForLaunch) and exports it via
+// applyModelLibraryExport. A replica that fails its HeadBucket (missing or
+// unreachable) never costs the box the library: one warning names the replica,
+// then the PRIMARY bucket goes through the same HeadBucket + link gate. Only
+// when the primary also fails is the library withheld.
+func applyModelLibraryExportForLaunch(ctx context.Context, cfg *config.Config, region string, target *LaunchTarget, awsCfg awssdk.Config, warn io.Writer) string {
+	bucket, bucketRegion := modelLibraryBucketForLaunch(cfg, region, target, warn)
+	if bucketRegion == "" {
+		return applyModelLibraryExport(ctx, bucket, modelLibraryHeaderIn(awsCfg, ""), target, warn)
+	}
+	if export, reason := modelLibraryExportFor(ctx, bucket, modelLibraryHeaderIn(awsCfg, bucketRegion), target); export != "" {
+		os.Setenv("KM_MODEL_LIBRARY_BUCKET", export) //nolint:errcheck
+		return export
+	} else if warn != nil {
+		if reason == "" {
+			reason = "not usable"
+		}
+		fmt.Fprintf(warn, "  [warn] model library replica %s (%s) is unavailable, falling back to the primary bucket %s: %s\n",
+			bucket, bucketRegion, cfg.GetModelLibraryBucket(), reason)
+	}
+	return applyModelLibraryExport(ctx, cfg.GetModelLibraryBucket(), modelLibraryHeaderIn(awsCfg, ""), target, warn)
+}
+
 // modelLibraryHeaderIn builds the HeadBucket client for a bucket in region
 // ("" = the create's own region).
 func modelLibraryHeaderIn(awsCfg awssdk.Config, region string) modelLibraryBucketHeader {

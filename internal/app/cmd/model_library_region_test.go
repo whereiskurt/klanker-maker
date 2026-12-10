@@ -3,12 +3,14 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
 	"github.com/whereiskurt/klanker-maker/pkg/compiler"
@@ -132,5 +134,76 @@ func TestModelLibraryReplica_ModuleInputEqualsExport(t *testing.T) {
 	}
 	if !strings.Contains(a.UserData, `export KM_MODEL_LIBRARY_BUCKET="`+export+`"`) {
 		t.Error("userdata identity export does not name the exported bucket")
+	}
+}
+
+// regionHeads installs a HeadBucket seam whose answer depends on the client's
+// region: us-east-1 is the primary's, us-east-2 the replica's.
+func regionHeads(t *testing.T, primaryErr, replicaErr error) map[string]*fakeLibHead {
+	t.Helper()
+	orig := newModelLibraryHeader
+	t.Cleanup(func() { newModelLibraryHeader = orig })
+	heads := map[string]*fakeLibHead{"us-east-1": {err: primaryErr}, "us-east-2": {err: replicaErr}}
+	newModelLibraryHeader = func(c awssdk.Config) modelLibraryBucketHeader {
+		h, ok := heads[c.Region]
+		if !ok {
+			t.Fatalf("unexpected HeadBucket region %q", c.Region)
+		}
+		return h
+	}
+	return heads
+}
+
+func TestApplyModelLibraryExportForLaunch_ReplicaPresent(t *testing.T) {
+	t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+	heads := regionHeads(t, nil, nil)
+	var warn bytes.Buffer
+	got := applyModelLibraryExportForLaunch(context.Background(), mlConfig("us-east-2"), "us-east-2", nil, awssdk.Config{Region: "us-east-1"}, &warn)
+	if got != mlReplica || os.Getenv("KM_MODEL_LIBRARY_BUCKET") != mlReplica {
+		t.Fatalf("got %q env %q, want %q", got, os.Getenv("KM_MODEL_LIBRARY_BUCKET"), mlReplica)
+	}
+	if heads["us-east-1"].calls != 0 || warn.Len() != 0 {
+		t.Errorf("primary must not be checked and nothing printed; primary calls %d, out %q", heads["us-east-1"].calls, warn.String())
+	}
+}
+
+// A missing replica falls back to the primary (same gate), with one warning.
+func TestApplyModelLibraryExportForLaunch_ReplicaMissingFallsBackToPrimary(t *testing.T) {
+	t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+	regionHeads(t, nil, &s3types.NotFound{})
+	var warn bytes.Buffer
+	got := applyModelLibraryExportForLaunch(context.Background(), mlConfig("us-east-2"), "us-east-2", nil, awssdk.Config{Region: "us-east-1"}, &warn)
+	if got != mlPrimary || os.Getenv("KM_MODEL_LIBRARY_BUCKET") != mlPrimary {
+		t.Fatalf("got %q env %q, want primary %q", got, os.Getenv("KM_MODEL_LIBRARY_BUCKET"), mlPrimary)
+	}
+	msg := warn.String()
+	if strings.Count(msg, "\n") != 1 || !strings.Contains(msg, mlReplica) || !strings.Contains(msg, "falling back") {
+		t.Errorf("warning = %q", msg)
+	}
+}
+
+// An unreachable replica (any HeadBucket error) also falls back.
+func TestApplyModelLibraryExportForLaunch_ReplicaErrorFallsBackToPrimary(t *testing.T) {
+	t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+	regionHeads(t, nil, errors.New("access denied"))
+	if got := applyModelLibraryExportForLaunch(context.Background(), mlConfig("us-east-2"), "us-east-2", nil, awssdk.Config{Region: "us-east-1"}, nil); got != mlPrimary {
+		t.Fatalf("got %q, want primary", got)
+	}
+}
+
+// Replica and primary both missing: nothing exported, an inherited value unset.
+func TestApplyModelLibraryExportForLaunch_BothMissingWithholds(t *testing.T) {
+	t.Setenv("KM_MODEL_LIBRARY_BUCKET", "inherited")
+	regionHeads(t, &s3types.NotFound{}, &s3types.NotFound{})
+	var warn bytes.Buffer
+	got := applyModelLibraryExportForLaunch(context.Background(), mlConfig("us-east-2"), "us-east-2", nil, awssdk.Config{Region: "us-east-1"}, &warn)
+	if got != "" {
+		t.Fatalf("got %q, want nothing exported", got)
+	}
+	if _, set := os.LookupEnv("KM_MODEL_LIBRARY_BUCKET"); set {
+		t.Errorf("KM_MODEL_LIBRARY_BUCKET must be unset, got %q", os.Getenv("KM_MODEL_LIBRARY_BUCKET"))
+	}
+	if !strings.Contains(warn.String(), mlReplica) || !strings.Contains(warn.String(), mlPrimary+" does not exist") {
+		t.Errorf("warnings = %q", warn.String())
 	}
 }

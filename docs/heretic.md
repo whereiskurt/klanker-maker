@@ -246,8 +246,10 @@ home box launching in a listed region read
 `{prefix}-models-{application-account}-{label}` for that region (for example
 `km-models-<account>-use2`) instead of the primary. km only selects that bucket;
 it does not create it, and replication (`infra/modules/s3-replication`) is not
-wired by km yet. The same HeadBucket gate applies, so a listed replica that does
-not exist leaves the box on the Hugging Face path, with a warning. A linked box
+wired by km yet. The replica gets the same HeadBucket check; if it is missing
+or unreachable, `km create` warns once and falls back to the primary bucket
+(same checks), so a missing replica never costs a box the library. Only when the
+primary also fails does the box take the Hugging Face path. A linked box
 always gets the primary bucket and reads it cross-region, because its grants
 name only the primary bucket; `km create` prints an info line when it skips a
 replica for that reason. Without `replica_regions`, every launch uses the
