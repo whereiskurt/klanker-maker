@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -40,20 +41,48 @@ type fakeS3 struct {
 	completes int
 	aborts    int
 	failPart  int // fail the Nth UploadPartCopy, 0 = never
+
+	mu        sync.Mutex
+	partDelay func(n int32) time.Duration // per-part latency (concurrency tests)
+	ifMatch   []string                    // CopySourceIfMatch of every UploadPartCopy
+	completed []int32                     // part numbers handed to Complete, in order
+	inFlight  int
+	maxFlight int
 }
 
 func (f *fakeS3) CreateMultipartUpload(_ context.Context, in *s3.CreateMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CreateMultipartUploadOutput, error) {
 	return &s3.CreateMultipartUploadOutput{UploadId: aws.String("u1")}, nil
 }
 func (f *fakeS3) UploadPartCopy(_ context.Context, in *s3.UploadPartCopyInput, _ ...func(*s3.Options)) (*s3.UploadPartCopyOutput, error) {
+	f.mu.Lock()
 	f.ranges = append(f.ranges, aws.ToString(in.CopySourceRange))
-	if f.failPart != 0 && len(f.ranges) == f.failPart {
+	f.ifMatch = append(f.ifMatch, aws.ToString(in.CopySourceIfMatch))
+	fail := f.failPart != 0 && len(f.ranges) == f.failPart
+	f.inFlight++
+	if f.inFlight > f.maxFlight {
+		f.maxFlight = f.inFlight
+	}
+	delay := f.partDelay
+	f.mu.Unlock()
+	if delay != nil {
+		time.Sleep(delay(aws.ToInt32(in.PartNumber)))
+	}
+	f.mu.Lock()
+	f.inFlight--
+	f.mu.Unlock()
+	if fail {
 		return nil, errors.New("part boom")
 	}
-	return &s3.UploadPartCopyOutput{CopyPartResult: &types.CopyPartResult{ETag: aws.String("e")}}, nil
+	return &s3.UploadPartCopyOutput{CopyPartResult: &types.CopyPartResult{ETag: aws.String(fmt.Sprintf("p%d", aws.ToInt32(in.PartNumber)))}}, nil
 }
 func (f *fakeS3) CompleteMultipartUpload(_ context.Context, in *s3.CompleteMultipartUploadInput, _ ...func(*s3.Options)) (*s3.CompleteMultipartUploadOutput, error) {
 	f.completes++
+	for _, p := range in.MultipartUpload.Parts {
+		if aws.ToString(p.ETag) != fmt.Sprintf("p%d", aws.ToInt32(p.PartNumber)) {
+			return nil, fmt.Errorf("part %d carries etag %s", aws.ToInt32(p.PartNumber), aws.ToString(p.ETag))
+		}
+		f.completed = append(f.completed, aws.ToInt32(p.PartNumber))
+	}
 	f.objs[aws.ToString(in.Key)] = &obj{}
 	return &s3.CompleteMultipartUploadOutput{}, nil
 }
@@ -308,6 +337,12 @@ func TestPromote_LargeFileUsesMultipartCopy(t *testing.T) {
 	if len(f.ranges) != 12 {
 		t.Fatalf("parts=%d", len(f.ranges))
 	}
+	sort.Slice(f.ranges, func(i, j int) bool {
+		var a, b int64
+		fmt.Sscanf(f.ranges[i], "bytes=%d-", &a)
+		fmt.Sscanf(f.ranges[j], "bytes=%d-", &b)
+		return a < b
+	})
 	var next int64
 	for _, r := range f.ranges {
 		var a, b int64
@@ -332,6 +367,9 @@ func TestPromote_MultipartCopyFailureAborts(t *testing.T) {
 	}
 	if f.aborts != 1 || f.completes != 0 || len(f.deletes) != 0 {
 		t.Fatalf("aborts=%d completes=%d deletes=%v", f.aborts, f.completes, f.deletes)
+	}
+	if _, ok := f.objs["models/"+slug+"/c1/km-manifest.json"]; ok {
+		t.Fatal("manifest written after a failed part")
 	}
 	if cur, _ := st.Current(context.Background(), slug); cur != "" {
 		t.Fatalf("current=%q", cur)
@@ -487,5 +525,71 @@ func TestRevisions_ListsManifestCommits(t *testing.T) {
 	got, err := newStore(f).Revisions(context.Background(), slug)
 	if err != nil || strings.Join(got, ",") != "c1,c2" {
 		t.Fatalf("got %v err %v", got, err)
+	}
+}
+
+// Parts run concurrently (bounded), finish out of order, and Complete still
+// receives them sorted by part number, each bound to the verified ETag.
+func TestPromote_MultipartPartsConcurrentCompleteSorted(t *testing.T) {
+	f := newFake()
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{etag: "e-big", size: 6 << 30}
+	// later parts finish first
+	f.partDelay = func(n int32) time.Duration { return time.Duration(13-n) * 3 * time.Millisecond }
+	if _, err := newStore(f).Promote(context.Background(), slug, bigManifest(), false); err != nil {
+		t.Fatal(err)
+	}
+	if f.maxFlight < 2 || f.maxFlight > CopyPartConcurrency {
+		t.Fatalf("max in flight = %d, want 2..%d", f.maxFlight, CopyPartConcurrency)
+	}
+	if len(f.completed) != 12 {
+		t.Fatalf("completed=%v", f.completed)
+	}
+	for i, n := range f.completed {
+		if n != int32(i+1) {
+			t.Fatalf("Complete got parts out of order: %v", f.completed)
+		}
+	}
+	for _, e := range f.ifMatch {
+		if e != "e-big" {
+			t.Fatalf("part copied without the verified ETag: %v", f.ifMatch)
+		}
+	}
+}
+
+func TestPromote_ConcurrentPartFailureLeavesNoSideEffects(t *testing.T) {
+	f := newFake()
+	m := promoteSetup(f, "c1", []byte("one"))
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{etag: "e-big", size: 6 << 30}
+	m.Files = append(m.Files, ManifestFile{Path: "big.bin", Size: 6 << 30, Verify: VerifyServe})
+	f.failPart = 5
+	f.partDelay = func(int32) time.Duration { return time.Millisecond }
+	st := newStore(f)
+	if _, err := st.Promote(context.Background(), slug, m, true); err == nil || !strings.Contains(err.Error(), "big.bin") {
+		t.Fatalf("err=%v", err)
+	}
+	if f.aborts != 1 || f.completes != 0 || len(f.deletes) != 0 {
+		t.Fatalf("aborts=%d completes=%d deletes=%v", f.aborts, f.completes, f.deletes)
+	}
+	if _, ok := f.objs["models/"+slug+"/c1/km-manifest.json"]; ok {
+		t.Fatal("manifest written")
+	}
+	if cur, _ := st.Current(context.Background(), slug); cur != "" {
+		t.Fatalf("current=%q", cur)
+	}
+}
+
+func TestPromote_ReportsEachPromotedFile(t *testing.T) {
+	f := newFake()
+	m := promoteSetup(f, "c1", []byte("one"), []byte("two"))
+	st := newStore(f)
+	var got []string
+	st.OnPromoted = func(n, total int, path string, size int64) {
+		got = append(got, fmt.Sprintf("%d/%d %s %d", n, total, path, size))
+	}
+	if _, err := st.Promote(context.Background(), slug, m, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(got, ",") != "1/2 a.bin 3,2/2 b.bin 3" {
+		t.Fatalf("progress=%v", got)
 	}
 }

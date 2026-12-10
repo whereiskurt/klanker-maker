@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -44,6 +45,9 @@ const CopyPartSize int64 = 512 * 1024 * 1024
 type Store struct {
 	S3     S3API
 	Bucket string
+	// OnPromoted, when set, is called by Promote after each staged file is
+	// copied to models/: n of total, the file's path and size.
+	OnPromoted func(n, total int, path string, size int64)
 }
 
 // Entry is one model in the library.
@@ -244,7 +248,7 @@ func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent
 	if len(missing) > 0 {
 		return false, fmt.Errorf("verify before promote: not uploaded: %s", strings.Join(missing, ", "))
 	}
-	for _, f := range snap.Files {
+	for i, f := range snap.Files {
 		src, dst := s.IncomingKey(slug, m.Commit, f.Path), s.ModelKey(slug, m.Commit, f.Path)
 		etag, err := requireETag(f.Path, etags[f.Path])
 		if err != nil {
@@ -260,6 +264,9 @@ func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent
 		}
 		if err != nil {
 			return false, fmt.Errorf("copy %s: %w", f.Path, err)
+		}
+		if s.OnPromoted != nil {
+			s.OnPromoted(i+1, len(snap.Files), f.Path, f.Size)
 		}
 	}
 	mb, err := json.MarshalIndent(m, "", "  ")
@@ -426,8 +433,16 @@ func (s *Store) Remove(ctx context.Context, slug, commit string) error {
 	return nil
 }
 
+// CopyPartConcurrency bounds the UploadPartCopy calls in flight for one file.
+// Sequential parts took ~3 minutes per 9.8 GB shard live; S3 server-side copy
+// scales with parallel parts.
+const CopyPartConcurrency = 8
+
 // multipartCopy copies a >5 GB object with UploadPartCopy over CopyPartSize
-// byte ranges, aborting the upload on any failure.
+// byte ranges, up to CopyPartConcurrency parts at a time. Every part carries
+// CopySourceIfMatch, so the whole object is bound to the verified bytes; the
+// completed parts are handed to CompleteMultipartUpload in part-number order.
+// Any failure cancels the remaining parts and aborts the upload.
 func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, etag *string) error {
 	cu, err := s.S3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(s.Bucket), Key: aws.String(dst),
@@ -440,26 +455,73 @@ func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, 
 			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
 		})
 	}
-	var parts []types.CompletedPart
-	for off, n := int64(0), int32(1); off < size; off, n = off+CopyPartSize, n+1 {
-		end := off + CopyPartSize - 1
-		if end > size-1 {
-			end = size - 1
+	nparts := int((size + CopyPartSize - 1) / CopyPartSize)
+	parts := make([]types.CompletedPart, nparts)
+	pctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		mu       sync.Mutex
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	fail := func(e error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = e
 		}
-		out, err := s.S3.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
-			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
-			PartNumber: aws.Int32(n), CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etag,
-			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),
-		})
-		if err != nil {
-			abort()
-			return fmt.Errorf("part %d: %w", n, err)
+		mu.Unlock()
+		cancel()
+	}
+	jobs := make(chan int)
+	workers := CopyPartConcurrency
+	if workers > nparts {
+		workers = nparts
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range jobs {
+				if pctx.Err() != nil {
+					continue
+				}
+				n := int32(i + 1)
+				off := int64(i) * CopyPartSize
+				end := off + CopyPartSize - 1
+				if end > size-1 {
+					end = size - 1
+				}
+				out, err := s.S3.UploadPartCopy(pctx, &s3.UploadPartCopyInput{
+					Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
+					PartNumber: aws.Int32(n), CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etag,
+					CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),
+				})
+				if err != nil {
+					fail(fmt.Errorf("part %d: %w", n, err))
+					continue
+				}
+				if out.CopyPartResult == nil {
+					fail(fmt.Errorf("part %d: empty copy result", n))
+					continue
+				}
+				parts[i] = types.CompletedPart{PartNumber: aws.Int32(n), ETag: out.CopyPartResult.ETag}
+			}
+		}()
+	}
+	for i := 0; i < nparts; i++ {
+		if pctx.Err() != nil {
+			break
 		}
-		if out.CopyPartResult == nil {
-			abort()
-			return fmt.Errorf("part %d: empty copy result", n)
-		}
-		parts = append(parts, types.CompletedPart{PartNumber: aws.Int32(n), ETag: out.CopyPartResult.ETag})
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+	if firstErr == nil && ctx.Err() != nil {
+		firstErr = ctx.Err()
+	}
+	if firstErr != nil {
+		abort()
+		return firstErr
 	}
 	if _, err := s.S3.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
 		Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
