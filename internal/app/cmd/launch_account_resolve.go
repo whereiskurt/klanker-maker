@@ -61,6 +61,9 @@ type LaunchTarget struct {
 	// EFSID is the linked account's shared filesystem id, or empty when the link
 	// was enrolled without --provision-efs.
 	EFSID string
+	// GPULauncherModuleVersion is the link's recorded gpu-launcher-account
+	// module version ("" = older than v1.2.0); it gates the model-library export.
+	GPULauncherModuleVersion string
 }
 
 // ResolveLaunchTarget resolves the effective launch-account link for a create (or
@@ -142,6 +145,8 @@ func ResolveLaunchTarget(ctx context.Context, cfg *config.Config, p *profile.San
 		BoxRoleARN:        link.BoxRoleARN,
 		ResultsBucket:     link.ResultsBucket,
 		EFSID:             link.EFSID,
+
+		GPULauncherModuleVersion: link.GPULauncherModuleVersion,
 	}, nil
 }
 

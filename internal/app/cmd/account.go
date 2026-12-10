@@ -202,6 +202,9 @@ type AccountLinkFragment struct {
 	StateBucket       string   `yaml:"state_bucket"`
 	LockTable         string   `yaml:"lock_table"`
 	StateKey          string   `yaml:"state_key"`
+	// GPULauncherModuleVersion is the gpu-launcher-account module version this
+	// add applied (gpuLauncherModuleVersion). Register carries it onto the link.
+	GPULauncherModuleVersion string `yaml:"gpu_launcher_module_version,omitempty"`
 }
 
 // ======================== Naming helpers ========================================
@@ -1100,6 +1103,8 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 		StateBucket:       bucket,
 		LockTable:         table,
 		StateKey:          key,
+
+		GPULauncherModuleVersion: gpuLauncherModuleVersion,
 	}
 	fragPath, err := writeAccountLinkFragment(frag)
 	if err != nil {

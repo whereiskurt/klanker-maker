@@ -82,7 +82,7 @@ func TestModelLibraryIncoming_Results(t *testing.T) {
 
 func TestModelLibraryLinkGrants_Results(t *testing.T) {
 	ctx := context.Background()
-	links := map[string]appcfg.LaunchAccountConfig{"east": {}}
+	links := map[string]appcfg.LaunchAccountConfig{"east": {GPULauncherModuleVersion: "v1.2.0"}}
 	sid := modelLibraryGrantSid("km", "east")
 	pol := func(action string) string {
 		return `{"Version":"2012-10-17","Statement":[{"Sid":"` + sid + `","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::1:role/x"},"Action":` + action + `,"Resource":"*"}]}`
@@ -107,5 +107,36 @@ func TestModelLibraryLinkGrants_Results(t *testing.T) {
 	r := checkModelLibraryLinkGrants(ctx, links, f, "b", "km")
 	if r.Status != CheckWarn || !strings.Contains(r.Remediation, "km account register east --from-fragment ~/.km/account-links/east.link.yaml") {
 		t.Errorf("missing grant: %+v", r)
+	}
+}
+
+// A link whose bucket-policy grant is present and read-only is still WARN when
+// it records gpu-launcher-account < v1.2.0 (or nothing): its box role cannot
+// read the library.
+func TestModelLibraryLinkGrants_OldLauncherModuleWarns(t *testing.T) {
+	ctx := context.Background()
+	pol := func(names ...string) string {
+		var stmts []string
+		for _, n := range names {
+			stmts = append(stmts, `{"Sid":"`+modelLibraryGrantSid("km", n)+`","Effect":"Allow","Principal":{"AWS":"arn:aws:iam::1:role/x"},"Action":["s3:GetObject","s3:ListBucket"],"Resource":"*"}`)
+		}
+		return `{"Version":"2012-10-17","Statement":[` + strings.Join(stmts, ",") + `]}`
+	}
+	for _, ver := range []string{"", "v1.1.0"} {
+		links := map[string]appcfg.LaunchAccountConfig{
+			"new": {GPULauncherModuleVersion: "v1.2.0"},
+			"old": {GPULauncherModuleVersion: ver},
+		}
+		f := &fakeModelLibS3{policy: pol("new", "old")}
+		r := checkModelLibraryLinkGrants(ctx, links, f, "b", "km")
+		if r.Status != CheckWarn {
+			t.Fatalf("version %q: status %v, want WARN: %+v", ver, r.Status, r)
+		}
+		if !strings.Contains(r.Message, "old") || strings.Contains(r.Message, "new,") {
+			t.Errorf("version %q: message should name only the old link: %q", ver, r.Message)
+		}
+		if !strings.Contains(r.Remediation, "km account add old ... --force then km account register old") {
+			t.Errorf("version %q: remediation %q", ver, r.Remediation)
+		}
 	}
 }

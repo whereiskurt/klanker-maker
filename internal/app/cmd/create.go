@@ -911,9 +911,9 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 	if cfg.ArtifactsBucket != "" {
 		os.Setenv("KM_ARTIFACTS_BUCKET", cfg.ArtifactsBucket)
 	}
-	if b := cfg.GetModelLibraryBucket(); b != "" {
-		os.Setenv("KM_MODEL_LIBRARY_BUCKET", b)
-	}
+	// Model library: exported only when the box can read it (bucket exists;
+	// a linked launch's link is on gpu-launcher-account >= v1.2.0).
+	applyModelLibraryExport(ctx, cfg.GetModelLibraryBucket(), newModelLibraryHeader(awsCfg), launchTarget, os.Stderr)
 	if cfg.Route53ZoneID != "" {
 		os.Setenv("KM_ROUTE53_ZONE_ID", cfg.Route53ZoneID)
 	}
@@ -3041,6 +3041,10 @@ func runCreateRemote(cfg *config.Config, profilePath string, onDemand bool, noBe
 			publishCreateCredential(ctx, cfg, desktopCredKind, sandboxID, credPath, []byte(cred))
 		}
 	}
+
+	// Model library: same decision as the local path (the create-handler re-runs
+	// it), so this compile and the remote one agree.
+	applyModelLibraryExport(ctx, cfg.GetModelLibraryBucket(), newModelLibraryHeader(awsCfg), launchTarget, os.Stderr)
 
 	// Step 7: Compile profile into artifacts
 	artifacts, err := compiler.Compile(resolvedProfile, sandboxID, onDemand, network, remoteAmiBDMDevices)

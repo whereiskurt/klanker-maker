@@ -70,6 +70,9 @@ func TestMain(m *testing.M) {
 	// (save/restore).
 	NewSharedCredStoreFunc = func(context.Context, *config.Config) (*sharedCredStore, error) { return nil, nil }
 
+	// Model library export decision: no S3 in tests (nil ⇒ no export).
+	newModelLibraryHeader = func(awssdk.Config) modelLibraryBucketHeader { return nil }
+
 	// km models: every external dependency fails loudly unless a test installs
 	// a fake (no AWS, no Hugging Face, no sops).
 	NewModelLibraryS3Func = func(context.Context, *config.Config) (modellib.S3API, error) {

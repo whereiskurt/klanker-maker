@@ -462,6 +462,8 @@ func RunAccountRegister(cfg *config.Config, opts AccountRegisterOpts, repoRoot s
 		StateBucket:       link.StateBucket,
 		LockTable:         link.LockTable,
 		StateKey:          link.StateKey,
+
+		GPULauncherModuleVersion: link.GPULauncherModuleVersion,
 	}
 
 	updated := make(map[string]config.LaunchAccountConfig, len(cfg.GetLaunchAccounts())+1)

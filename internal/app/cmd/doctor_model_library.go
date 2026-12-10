@@ -94,7 +94,9 @@ func checkModelLibraryIncoming(ctx context.Context, api ModelLibraryS3API, bucke
 }
 
 // checkModelLibraryLinkGrants verifies every registered link has its library
-// read grant and that no grant was widened beyond s3:GetObject/s3:ListBucket.
+// read grant, that no grant was widened beyond s3:GetObject/s3:ListBucket, and
+// that the link records gpu-launcher-account >= v1.2.0 (the box-role half of
+// the grant).
 func checkModelLibraryLinkGrants(ctx context.Context, links map[string]appcfg.LaunchAccountConfig, api ModelLibraryS3API, bucket, prefix string) CheckResult {
 	name := "Model Library Link Grants"
 	if bucket == "" {
@@ -120,8 +122,14 @@ func checkModelLibraryLinkGrants(ctx context.Context, links map[string]appcfg.La
 	for _, s := range doc.Statement {
 		bySid[s.Sid] = s
 	}
-	var okLinks, missing, widened []string
+	var okLinks, missing, widened, oldModule []string
 	for _, n := range sortedLaunchAccountLinkNames(links) {
+		// The bucket-policy half alone is not enough: a link enrolled before
+		// gpu-launcher-account v1.2.0 has no read grant on its box role, so
+		// km create withholds the library from boxes launched through it.
+		if !launcherVersionAtLeast(links[n].GPULauncherModuleVersion, modelLibraryMinLauncherVersion) {
+			oldModule = append(oldModule, n)
+		}
 		stmt, present := bySid[modelLibraryGrantSid(prefix, n)]
 		switch {
 		case !present:
@@ -132,8 +140,15 @@ func checkModelLibraryLinkGrants(ctx context.Context, links map[string]appcfg.La
 			okLinks = append(okLinks, n)
 		}
 	}
-	if len(missing) > 0 || len(widened) > 0 {
+	if len(missing) > 0 || len(widened) > 0 || len(oldModule) > 0 {
 		var parts, fixes []string
+		if len(oldModule) > 0 {
+			parts = append(parts, fmt.Sprintf("link(s) %s on gpu-launcher-account older than %s (or unrecorded): their boxes cannot read the model library and km create will not offer it",
+				strings.Join(oldModule, ", "), modelLibraryMinLauncherVersion))
+			for _, n := range oldModule {
+				fixes = append(fixes, fmt.Sprintf("km account add %s ... --force then km account register %s", n, n))
+			}
+		}
 		if len(missing) > 0 {
 			parts = append(parts, fmt.Sprintf("missing model library grant for %s", strings.Join(missing, ", ")))
 			for _, n := range missing {

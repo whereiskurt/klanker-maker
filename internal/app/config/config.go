@@ -575,6 +575,12 @@ type LaunchAccountConfig struct {
 	StateBucket       string   `mapstructure:"state_bucket"       yaml:"state_bucket"`
 	LockTable         string   `mapstructure:"lock_table"         yaml:"lock_table"`
 	StateKey          string   `mapstructure:"state_key"          yaml:"state_key"`
+	// GPULauncherModuleVersion is the gpu-launcher-account module version `km
+	// account add` applied for this link (e.g. "v1.2.0"). Empty = recorded by an
+	// older km, i.e. older than v1.2.0. A box launched through a link below
+	// v1.2.0 has no model-library read grant, so `km create` does not tell it
+	// about the library (see modelLibraryExportFor in internal/app/cmd).
+	GPULauncherModuleVersion string `mapstructure:"gpu_launcher_module_version" yaml:"gpu_launcher_module_version,omitempty"`
 }
 
 // GithubRepoEntry maps a GitHub repository (by match pattern) to a km alias,
