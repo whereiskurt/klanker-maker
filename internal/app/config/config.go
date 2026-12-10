@@ -2041,6 +2041,27 @@ type ModelLibraryConfig struct {
 	ReplicaRegions []string `mapstructure:"replica_regions" yaml:"replica_regions,omitempty"`
 }
 
+// awsRegionPattern matches an AWS region name (us-east-2, us-gov-west-1,
+// ap-southeast-1). A replica_regions entry that does not match it is a typo
+// (use2, US-EAST-2) and can never select a replica.
+var awsRegionPattern = regexp.MustCompile(`^[a-z]{2}(-gov|-iso[a-z]?)?-[a-z]+-[0-9]+$`)
+
+// ModelLibraryReplicaRegionWarnings returns one message per
+// model_library.replica_regions entry that does not look like an AWS region
+// name, so a typo is reported instead of silently never matching.
+func (c *Config) ModelLibraryReplicaRegionWarnings() []string {
+	if c == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range c.ModelLibrary.ReplicaRegions {
+		if !awsRegionPattern.MatchString(r) {
+			out = append(out, fmt.Sprintf("km-config.yaml model_library.replica_regions entry %q is not an AWS region name (expected e.g. us-east-2); it is ignored", r))
+		}
+	}
+	return out
+}
+
 // GetModelLibraryBucketForRegion returns the model-library bucket a box
 // launching in region should read: the replica bucket when region is listed in
 // model_library.replica_regions (and is not the primary region), else the
@@ -2056,7 +2077,7 @@ func (c *Config) GetModelLibraryBucketForRegion(region string) string {
 		return primary
 	}
 	for _, r := range c.ModelLibrary.ReplicaRegions {
-		if strings.TrimSpace(r) == region {
+		if r == region && awsRegionPattern.MatchString(r) {
 			return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, regionLabelOf(region))
 		}
 	}

@@ -90,6 +90,11 @@ func modelLibraryExportFor(ctx context.Context, bucket string, head modelLibrary
 // HeadBucket sent to the wrong region with a 301, which would withhold an
 // existing replica.
 func modelLibraryBucketForLaunch(cfg *config.Config, region string, target *LaunchTarget, info io.Writer) (bucket, bucketRegion string) {
+	if info != nil {
+		for _, w := range cfg.ModelLibraryReplicaRegionWarnings() {
+			fmt.Fprintf(info, "  [warn] %s\n", w)
+		}
+	}
 	primary := cfg.GetModelLibraryBucket()
 	chosen := cfg.GetModelLibraryBucketForRegion(region)
 	if chosen == primary {

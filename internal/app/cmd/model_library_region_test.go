@@ -207,3 +207,15 @@ func TestApplyModelLibraryExportForLaunch_BothMissingWithholds(t *testing.T) {
 		t.Errorf("warnings = %q", warn.String())
 	}
 }
+
+// A malformed replica_regions entry is warned about at create time.
+func TestModelLibraryBucketForLaunch_WarnsOnMalformedReplicaRegion(t *testing.T) {
+	var out bytes.Buffer
+	b, r := modelLibraryBucketForLaunch(mlConfig("use2"), "us-east-2", nil, &out)
+	if b != mlPrimary || r != "" {
+		t.Fatalf("got (%q,%q), want primary", b, r)
+	}
+	if !strings.Contains(out.String(), `"use2"`) || !strings.Contains(out.String(), "[warn]") {
+		t.Errorf("output = %q", out.String())
+	}
+}

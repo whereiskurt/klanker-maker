@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
@@ -100,4 +101,30 @@ accounts:
 			t.Errorf("absent block must resolve to primary, got %q", got)
 		}
 	})
+}
+
+// A replica_regions entry that is not an AWS region name is reported (once per
+// entry) and never selects a replica.
+func TestModelLibraryReplicaRegionWarnings(t *testing.T) {
+	cfg := config.Config{ApplicationAccountID: "052251888500", PrimaryRegion: "us-east-1", ResourcePrefix: "km"}
+	if w := cfg.ModelLibraryReplicaRegionWarnings(); len(w) != 0 {
+		t.Errorf("no replicas: got %v", w)
+	}
+	cfg.ModelLibrary.ReplicaRegions = []string{"us-east-2", "use2", "US-EAST-2", " us-west-2", "us-gov-west-1", "ap-southeast-1"}
+	w := cfg.ModelLibraryReplicaRegionWarnings()
+	if len(w) != 3 {
+		t.Fatalf("want 3 warnings (use2, US-EAST-2, \" us-west-2\"), got %d: %v", len(w), w)
+	}
+	for i, bad := range []string{`"use2"`, `"US-EAST-2"`, `" us-west-2"`} {
+		if !strings.Contains(w[i], bad) || !strings.Contains(w[i], "replica_regions") {
+			t.Errorf("warning %d = %q, want it to name %s", i, w[i], bad)
+		}
+	}
+	primary := cfg.GetModelLibraryBucket()
+	if got := cfg.GetModelLibraryBucketForRegion("us-west-2"); got != primary {
+		t.Errorf("malformed \" us-west-2\" must not select a replica, got %q", got)
+	}
+	if got := cfg.GetModelLibraryBucketForRegion("us-east-2"); got != "km-models-052251888500-use2" {
+		t.Errorf("valid entry: got %q", got)
+	}
 }
