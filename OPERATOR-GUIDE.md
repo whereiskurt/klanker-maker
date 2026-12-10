@@ -970,6 +970,15 @@ No SandboxProfile schema change ⇒ no sandbox recreate. Absent or false →
 byte-identical to Phase 100. Full runbook + two-install UAT:
 `docs/github-bridge.md` § Phase 101.
 
+### Deploying the model library
+
+```bash
+make build && make build-lambdas && km init --dry-run=false
+km account register <link> --aws-profile <home>   # every link, after every km init
+```
+
+Adds the versioned `{prefix}-models-…` bucket and its IAM grants. Existing sandboxes gain library access only on recreate. See `docs/heretic.md` § Model library.
+
 ### Scoped init — push a config-key edit to a single Lambda (Phase 105)
 
 When you edit a bridge config key in `km-config.yaml` (e.g. `github.default_router`, `github.repos`, `github.commands`, `h1.programs`, `slack.mention_only`) you can push the change to just that Lambda's env block + IAM without running the full ~27-module fleet:

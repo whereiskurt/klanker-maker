@@ -227,6 +227,12 @@ The home side needs nothing: the create-handler and ttl-handler
 `sts:AssumeRole` grants, the artifacts-bucket grant and the create path all
 read role ARNs from each link's record, never from a naming pattern.
 
+**Model library (v1.2.0).** `gpu-launcher-account` v1.2.0 adds a read-only
+grant on the home model-library bucket, so boxes in a link can load models
+from the library (`docs/heretic.md` § Model library). An existing link picks
+it up with `km account add <link> ... --force`, then `km account register <link>`;
+re-register after every `km init`.
+
 ### `km account list` / `km account rm`
 
 ```bash

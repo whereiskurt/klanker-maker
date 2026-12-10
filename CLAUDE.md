@@ -2102,6 +2102,7 @@ this. Same deploy surface; existing sandboxes keep the gap until recreate.
 | kubectl in a sandbox against a cluster only your laptop can reach — `km tunnel` operator runbook: prerequisites, flags, troubleshooting, the `socks` mode, deploy surface | `docs/k8s-reverse-tunnel.md` (Phase 130) |
 | **How the k8s tunnel actually works** — the three nested tunnels and why SSM forced SSH-inside-SSM, the ExecCredential proxy and why the broker is deliberately dumb, the `tls-server-name`-vs-CA split, the exec apiVersion exact-match trap, the precise trust boundary, and why the deploy surface is `make build` alone | `docs/k8s-reverse-tunnel-internals.md` (Phase 130) |
 | Run Hermes Agent + WebUI on a sandbox in the background and reach it from a browser — `km hermes start|stop|status`, `km hermes <sb>` + password over SSM, the release pair, Bedrock seeding, signal 10, locked-egress recipe | `docs/hermes.md` |
+| Mirror Hugging Face models into an S3 library and serve them from it — `km models add/list/show/use/rm`, `km-serve` library-first, the trust model, capacity-link read grant (`gpu-launcher-account` v1.2.0), deploy order | `docs/heretic.md` § Model library |
 | Run T3 Code on a sandbox in the background and reach it from a browser — `km t3 start|stop|status`, `km t3 <sb>` pairing over SSM, signal 9 and the signal 5 cgroup exclusion, the presence token, locked-egress libatomic recipe | `docs/t3code.md` |
 | Persistent agent panes that survive detach — `km herdr start`, the base/tools/herdr fragment, km-presence signal 8, the pause-vs-stop lifecycle trap, the ssh-config conflict, deploy surface | `docs/herdr-remote-attach.md` |
 | Ask the bot to DM someone — `km-slack dm`, who it may DM, the continuity row, the `im:write` scope | `docs/slack-notifications.md` § Bot-initiated DMs |
@@ -2252,6 +2253,7 @@ Infra sidecars also live here (`km-http-proxy`, `km-dns-proxy`, `km-audit-log`, 
 - `km hermes start <sandbox-id>` — install Hermes Agent + WebUI (pinned release pair) if needed and start `km-hermes.service` on the box's 127.0.0.1:8787 (`--agent-version`, `--webui-version`, `--model`, `--rotate-password`)
 - `km hermes <sandbox-id>` — reconnecting SSM forward to the WebUI on localhost:8788, plus the login password (`--local-port`, `--no-password`)
 - `km hermes status <sandbox-id>` / `km hermes stop <sandbox-id>` — report install/versions/server/provider/signal 10; stop and disable the server (stays stopped across resume)
+- `km models add <hf-repo> [--revision] [--on <sandbox>] [--name] [--set-current]` / `list` / `show <name>` / `use <name> <commit>` / `rm <name>` — S3 model library of Hugging Face models; a box mirrors, the laptop verifies and promotes; `km-serve` reads it first
 - `km cluster add --name <name> --oidc-provider-arn <arn>` — provision cross-account IRSA role (`--namespace`, `--service-account`, `--aws-profile`, `--region`, `--dry-run`, `--register-oidc-provider`)
 - `km cluster list` — show configured cross-account cluster roles
 - `km cluster rm <name>` — destroy a cluster IRSA role

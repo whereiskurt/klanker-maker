@@ -228,8 +228,9 @@ us-east-1 bucket. Adding a replica means the helper returns
 
 ## Left to the builder
 
-- Files over 5GB: multipart checksum strategy (see Trust model). Check how
-  often the first five target repos have shards above 5GB before building it.
+- Files over 5GB: decided, no size limit. Files up to 5 GiB are verified by
+  S3's stored checksum at promotion; larger files are verified by size at
+  promotion and by sha256 on the box at serve time.
 - Whether `hf download` of a single file per call is fast enough, or the box
   should download a small batch at a time (bounded disk).
 - Exact SSM progress reporting.

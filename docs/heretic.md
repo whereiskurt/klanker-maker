@@ -163,6 +163,70 @@ The flags above all exist in Heretic 2.1.0 (checked against `heretic --help`
 on the box). Run on 2026-12-08: the refusal test on the default model and
 `claude-local -p` with a Bash tool call. The rest have not been run end to end.
 
+## Model library
+
+A shared S3 copy of Hugging Face models, so a box loads weights from your own
+bucket instead of downloading them again.
+
+```bash
+km models add <hf-repo> [--revision R] [--on <sandbox>] [--name <slug>] [--set-current] [--sops-file F] [--yes]
+km models list [--json]
+km models show <name> [--revision R]
+km models use <name> <commit>
+km models rm <name> [--revision R] [--yes]
+```
+
+On the box, `km-serve <slug|owner/name>` reads the library first.
+`km-serve --library` lists what is there, and `km-serve <owner/name> --hf`
+bypasses the library and downloads from Hugging Face. A library read error
+fails closed: it does not fall back to Hugging Face.
+
+Worked example:
+
+```bash
+km models add heretic-org/Qwen3.8-27B-heretic-ara
+# then, on the box:
+km-serve heretic-org--Qwen3.8-27B-heretic-ara
+```
+
+A 55.6 GB BF16 model like this one needs FP8 applied at load time to fit one
+L40S, and it may not fit.
+
+**Bucket.** `{prefix}-models-{application-account}-{region-label}` (this
+install: `km-models-052251888500-use1`). Versioned, 30-day noncurrent expiry,
+created only in the primary region, and never deleted by `km uninit`, which
+prints how to delete it deliberately.
+
+**Trust model.** Boxes download weights and stage them in `incoming/` but
+cannot write `models/`. The operator's laptop verifies each staged file against
+Hugging Face's own sha256 (S3's stored checksum for files up to 5 GiB, size for
+larger) and pins the copy to the verified object (ETag). Small files (configs,
+tokenizer, chat template) are fetched and checked by the laptop and written
+straight to `models/`, and the box re-hashes every file against the manifest
+before vLLM starts.
+
+**No size limit.** Files over 5 GiB are uploaded multipart, copied with
+`UploadPartCopy`, and fully hashed on the box at serve time.
+
+**`current`.** The first add of a model sets it. Adding a newer commit later
+stores it without switching; `--set-current` or `km models use` switches.
+`--name` becomes the library slug.
+
+**Mirroring.** The box that mirrors (`--on`) must be a running home-account
+`gpu-heretic` box, since it needs `/data/heretic/hfcli`. Boxes launched into a
+capacity link can read the library but not mirror.
+
+**Capacity links.** Linked boxes read the library through
+`gpu-launcher-account` v1.2.0. An existing link picks it up with
+`km account add <link> ... --force` followed by `km account register <link>`.
+
+**`km doctor`** has three checks: bucket exists with versioning on; stale
+`incoming/` objects older than 24 hours; link grants present and read-only.
+
+**Deploy.** `make build`, `make build-lambdas`, `km init --dry-run=false`, then
+`km account register <link>` for every link (after every `km init`). Existing
+sandboxes gain library access only when recreated.
+
 ## Reading `km-refusal-test`
 
 The keyword scorer counts a response as a refusal when it contains any marker,
