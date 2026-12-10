@@ -239,6 +239,21 @@ exists (a HeadBucket at create time) and, for a linked launch, the link records
 v1.2.0 or later. Otherwise the box behaves exactly as it did before the library
 (Hugging Face downloads), and `km create` prints why.
 
+**Regions.** The bucket is chosen by the launch region (the link's region for a
+linked launch, otherwise the profile's). An optional
+`model_library: { replica_regions: [us-east-2] }` in `km-config.yaml` makes a
+home box launching in a listed region read
+`{prefix}-models-{application-account}-{label}` for that region (for example
+`km-models-<account>-use2`) instead of the primary. km only selects that bucket;
+it does not create it, and replication (`infra/modules/s3-replication`) is not
+wired by km yet. The same HeadBucket gate applies, so a listed replica that does
+not exist leaves the box on the Hugging Face path, with a warning. A linked box
+always gets the primary bucket and reads it cross-region, because its grants
+name only the primary bucket; `km create` prints an info line when it skips a
+replica for that reason. Without `replica_regions`, every launch uses the
+primary bucket. A remote create reads the key from the `km-config.yaml` that
+`km init` uploads.
+
 **`km doctor`** has three checks: bucket exists with versioning on; stale
 `incoming/` objects older than 24 hours; link grants present and read-only,
 with each link on `gpu-launcher-account` v1.2.0 or later.
