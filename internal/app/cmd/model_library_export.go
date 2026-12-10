@@ -13,6 +13,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+
+	"github.com/whereiskurt/klanker-maker/internal/app/config"
 )
 
 // modelLibraryMinLauncherVersion is the first gpu-launcher-account module
@@ -65,6 +67,53 @@ func modelLibraryExportFor(ctx context.Context, bucket string, head modelLibrary
 		return "", fmt.Sprintf("model library bucket %s is not reachable (%v); this box will not use the library", bucket, err)
 	}
 	return bucket, ""
+}
+
+// modelLibraryBucketForLaunch picks the library bucket a create offers to the
+// box, by LAUNCH region (the link's region for a linked launch, else the
+// profile's): a replica from model_library.replica_regions when one is listed
+// for that region, else the primary. The result then goes through the same
+// HeadBucket (and link-version) gate as before, so a listed replica that does
+// not exist yet is withheld, not exported.
+//
+// A linked launch always keeps the PRIMARY bucket: its box reads the library
+// through grants that name the primary bucket's ARN (gpu-launcher-account
+// v1.2.0's model_library_bucket_arn and the bucket policy `km account
+// register` writes), so a replica would be unreadable. It reads the primary
+// cross-region instead, and info says why once.
+//
+// A home launch needs no such care: the ec2spot grant and the service.hcl
+// input are both rendered from KM_MODEL_LIBRARY_BUCKET, i.e. this value.
+//
+// bucketRegion is "" for the primary bucket (HeadBucket with the create's own
+// client, as before) and the launch region for a replica: S3 answers a
+// HeadBucket sent to the wrong region with a 301, which would withhold an
+// existing replica.
+func modelLibraryBucketForLaunch(cfg *config.Config, region string, target *LaunchTarget, info io.Writer) (bucket, bucketRegion string) {
+	primary := cfg.GetModelLibraryBucket()
+	chosen := cfg.GetModelLibraryBucketForRegion(region)
+	if chosen == primary {
+		return chosen, ""
+	}
+	if target == nil {
+		return chosen, region
+	}
+	if info != nil {
+		fmt.Fprintf(info, "  [info] model library: launch account %q is in %s, which lists replica %s, but linked boxes are granted only the primary bucket; "+
+			"reading %s cross-region (replica reads for linked boxes need replica grants)\n",
+			target.LinkName, region, chosen, primary)
+	}
+	return primary, ""
+}
+
+// modelLibraryHeaderIn builds the HeadBucket client for a bucket in region
+// ("" = the create's own region).
+func modelLibraryHeaderIn(awsCfg awssdk.Config, region string) modelLibraryBucketHeader {
+	if region != "" {
+		awsCfg = awsCfg.Copy()
+		awsCfg.Region = region
+	}
+	return newModelLibraryHeader(awsCfg)
 }
 
 // applyModelLibraryExport runs modelLibraryExportFor and sets or UNSETS

@@ -912,8 +912,12 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 		os.Setenv("KM_ARTIFACTS_BUCKET", cfg.ArtifactsBucket)
 	}
 	// Model library: exported only when the box can read it (bucket exists;
-	// a linked launch's link is on gpu-launcher-account >= v1.2.0).
-	applyModelLibraryExport(ctx, cfg.GetModelLibraryBucket(), newModelLibraryHeader(awsCfg), launchTarget, os.Stderr)
+	// a linked launch's link is on gpu-launcher-account >= v1.2.0). The bucket
+	// is chosen by launch region (replica_regions); the region is resolved
+	// here without its warning, which Step 6 prints.
+	libRegion, _ := resolveLaunchRegion(resolvedProfile.Spec.Runtime.Region, launchTarget)
+	libBucket, libBucketRegion := modelLibraryBucketForLaunch(cfg, libRegion, launchTarget, os.Stderr)
+	applyModelLibraryExport(ctx, libBucket, modelLibraryHeaderIn(awsCfg, libBucketRegion), launchTarget, os.Stderr)
 	if cfg.Route53ZoneID != "" {
 		os.Setenv("KM_ROUTE53_ZONE_ID", cfg.Route53ZoneID)
 	}
@@ -3044,7 +3048,8 @@ func runCreateRemote(cfg *config.Config, profilePath string, onDemand bool, noBe
 
 	// Model library: same decision as the local path (the create-handler re-runs
 	// it), so this compile and the remote one agree.
-	applyModelLibraryExport(ctx, cfg.GetModelLibraryBucket(), newModelLibraryHeader(awsCfg), launchTarget, os.Stderr)
+	libBucket, libBucketRegion := modelLibraryBucketForLaunch(cfg, region, launchTarget, os.Stderr)
+	applyModelLibraryExport(ctx, libBucket, modelLibraryHeaderIn(awsCfg, libBucketRegion), launchTarget, os.Stderr)
 
 	// Step 7: Compile profile into artifacts
 	artifacts, err := compiler.Compile(resolvedProfile, sandboxID, onDemand, network, remoteAmiBDMDevices)

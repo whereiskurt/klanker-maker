@@ -1345,6 +1345,12 @@ type Config struct {
 	// Absent => Outpost nil => dormant.
 	Wiz WizConfig `mapstructure:"wiz" yaml:"wiz,omitempty"`
 
+	// ModelLibrary holds optional model-library settings (km-config.yaml key
+	// model_library). Absent => zero value => the primary-region bucket only.
+	// CRITICAL: "model_library" must be in the v2→v merge-list in Load() or
+	// this block is silently ignored (project_config_key_merge_list footgun).
+	ModelLibrary ModelLibraryConfig `mapstructure:"model_library" yaml:"model_library,omitempty"`
+
 	// YAMLDefaults holds the raw km-config.yaml values for env-bound keys,
 	// snapshotted during Load() BEFORE viper's AutomaticEnv binds env vars into
 	// the cfg fields. Used by ExportTerragruntEnvVars to detect drift between
@@ -1610,6 +1616,11 @@ func Load() (*Config, error) {
 			// footgun). NEW top-level key; decoded atomically by
 			// v.UnmarshalKey("wiz", &cfg.Wiz) below — no sibling "wiz.*" entries.
 			"wiz",
+			// Model library block (replica_regions). CRITICAL: without this
+			// entry the model_library: block is silently dropped and every
+			// launch region resolves to the primary bucket. Decoded atomically
+			// by v.UnmarshalKey("model_library", ...) below.
+			"model_library",
 			// Profile overlay directories searched when resolving `extends:`
 			// (profile.Resolve, via km create / km validate / km capacity) and by
 			// FindProfilesReferencingAMI. CRITICAL: without this entry an operator
@@ -1899,6 +1910,9 @@ func Load() (*Config, error) {
 	if err := v.UnmarshalKey("wiz", &cfg.Wiz); err != nil {
 		return nil, fmt.Errorf("decode wiz config: %w", err)
 	}
+	if err := v.UnmarshalKey("model_library", &cfg.ModelLibrary); err != nil {
+		return nil, fmt.Errorf("decode model_library config: %w", err)
+	}
 	if cfg.Wiz.Outpost != nil {
 		if err := cfg.Wiz.Outpost.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid km-config.yaml: %w", err)
@@ -2019,6 +2033,36 @@ func (c *Config) GetModelLibraryBucket() string {
 	return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, c.GetRegionLabel())
 }
 
+// ModelLibraryConfig is the km-config.yaml model_library: block.
+type ModelLibraryConfig struct {
+	// ReplicaRegions lists regions that hold a replica of the model library
+	// bucket ({prefix}-models-{account}-{label(region)}). km only SELECTS a
+	// replica for a launch in that region; it does not create or replicate it.
+	ReplicaRegions []string `mapstructure:"replica_regions" yaml:"replica_regions,omitempty"`
+}
+
+// GetModelLibraryBucketForRegion returns the model-library bucket a box
+// launching in region should read: the replica bucket when region is listed in
+// model_library.replica_regions (and is not the primary region), else the
+// primary bucket (GetModelLibraryBucket). "" when the application account is
+// unset. With no replica_regions it always equals GetModelLibraryBucket().
+func (c *Config) GetModelLibraryBucketForRegion(region string) string {
+	primary := c.GetModelLibraryBucket()
+	if primary == "" {
+		return ""
+	}
+	region = strings.TrimSpace(region)
+	if region == "" || regionLabelOf(region) == c.GetRegionLabel() {
+		return primary
+	}
+	for _, r := range c.ModelLibrary.ReplicaRegions {
+		if strings.TrimSpace(r) == region {
+			return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, regionLabelOf(region))
+		}
+	}
+	return primary
+}
+
 // GetNATGatewayEnabled returns whether the install-level per-AZ NAT gateway
 // toggle (network.nat_gateway) is on. Nil-safe: a nil receiver or a nil
 // Network.NATGateway pointer (key absent from km-config.yaml) both resolve to
@@ -2077,6 +2121,12 @@ func (c *Config) GetRegionLabel() string {
 	if region == "" {
 		return "use1"
 	}
+	return regionLabelOf(region)
+}
+
+// regionLabelOf converts a region name to its short label (us-east-2 → use2),
+// matching compiler.RegionLabel.
+func regionLabelOf(region string) string {
 	parts := strings.Split(region, "-")
 	if len(parts) < 3 {
 		return region
