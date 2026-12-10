@@ -78,11 +78,14 @@ func copySource(bucket, key string) string {
 	return bucket + "/" + strings.Join(segs, "/")
 }
 
-func etagPtr(e string) *string {
+// requireETag binds a copy to the verified bytes. An empty ETag would make
+// CopySourceIfMatch unset, i.e. an unconditional copy of whatever is staged at
+// copy time, so it is an error, never a fallback.
+func requireETag(path, e string) (*string, error) {
 	if e == "" {
-		return nil
+		return nil, fmt.Errorf("%s: staged object has no ETag; refusing an unconditional copy", path)
 	}
-	return aws.String(e)
+	return aws.String(e), nil
 }
 
 func isNotFound(err error) bool {
@@ -111,9 +114,47 @@ func (s *Store) VerifyIncoming(ctx context.Context, slug string, snap hfhub.Snap
 	return missing, err
 }
 
+// RepairIncoming is VerifyIncoming for the add flow: a staged object whose
+// checksum or size does not match is DELETED and reported as missing (and in
+// removed), so the next mirror re-uploads it instead of wedging every retry.
+// Promote's own verification stays fatal on a mismatch.
+func (s *Store) RepairIncoming(ctx context.Context, slug string, snap hfhub.Snapshot) (missing, removed []string, err error) {
+	missing, mismatched, _, err := s.check(ctx, slug, snap)
+	if err != nil {
+		return missing, nil, err
+	}
+	for _, mm := range mismatched {
+		if _, derr := s.S3.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: aws.String(s.Bucket), Key: aws.String(s.IncomingKey(slug, snap.Commit, mm.path)),
+		}); derr != nil {
+			return missing, removed, fmt.Errorf("delete bad staged %s (%s): %w", mm.path, mm.reason, derr)
+		}
+		removed = append(removed, mm.path+": "+mm.reason)
+		missing = append(missing, mm.path)
+	}
+	return missing, removed, nil
+}
+
+// mismatch is one staged object whose bytes do not match the snapshot.
+type mismatch struct{ path, reason string }
+
 // verify is VerifyIncoming that also returns each verified object's ETag, so
-// the copy can be bound to exactly the bytes that were verified.
+// the copy can be bound to exactly the bytes that were verified. Any mismatch
+// is fatal.
 func (s *Store) verify(ctx context.Context, slug string, snap hfhub.Snapshot) (missing []string, etags map[string]string, err error) {
+	missing, mismatched, etags, err := s.check(ctx, slug, snap)
+	if err != nil {
+		return missing, nil, err
+	}
+	if len(mismatched) > 0 {
+		return missing, nil, fmt.Errorf("%s: %s", mismatched[0].path, mismatched[0].reason)
+	}
+	return missing, etags, nil
+}
+
+// check heads every LFS file of snap under incoming/ and sorts them into
+// missing, mismatched, and verified (with ETag). err is for real failures only.
+func (s *Store) check(ctx context.Context, slug string, snap hfhub.Snapshot) (missing []string, mismatched []mismatch, etags map[string]string, err error) {
 	etags = map[string]string{}
 	for _, f := range snap.Files {
 		if !f.LFS {
@@ -128,23 +169,25 @@ func (s *Store) verify(ctx context.Context, slug string, snap hfhub.Snapshot) (m
 				missing = append(missing, f.Path)
 				continue
 			}
-			return missing, nil, fmt.Errorf("head %s: %w", key, herr)
+			return missing, mismatched, nil, fmt.Errorf("head %s: %w", key, herr)
 		}
 		if f.Size <= SinglePartLimit {
 			want, derr := hex.DecodeString(f.SHA256)
 			if derr != nil {
-				return missing, nil, fmt.Errorf("%s: bad sha256: %w", f.Path, derr)
+				return missing, mismatched, nil, fmt.Errorf("%s: bad sha256: %w", f.Path, derr)
 			}
 			got := aws.ToString(out.ChecksumSHA256)
 			if got != base64.StdEncoding.EncodeToString(want) {
-				return missing, nil, fmt.Errorf("%s: checksum mismatch (S3 has %q, expected sha256 %s)", f.Path, got, f.SHA256)
+				mismatched = append(mismatched, mismatch{f.Path, fmt.Sprintf("checksum mismatch (S3 has %q, expected sha256 %s)", got, f.SHA256)})
+				continue
 			}
 		} else if got := aws.ToInt64(out.ContentLength); got != f.Size {
-			return missing, nil, fmt.Errorf("%s: size mismatch (S3 has %d, expected %d)", f.Path, got, f.Size)
+			mismatched = append(mismatched, mismatch{f.Path, fmt.Sprintf("size mismatch (S3 has %d, expected %d)", got, f.Size)})
+			continue
 		}
 		etags[f.Path] = aws.ToString(out.ETag)
 	}
-	return missing, etags, nil
+	return missing, mismatched, etags, nil
 }
 
 // PutSmallFile writes a small non-LFS file (hashed by the laptop) straight to
@@ -203,13 +246,16 @@ func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent
 	}
 	for _, f := range snap.Files {
 		src, dst := s.IncomingKey(slug, m.Commit, f.Path), s.ModelKey(slug, m.Commit, f.Path)
-		var err error
+		etag, err := requireETag(f.Path, etags[f.Path])
+		if err != nil {
+			return false, fmt.Errorf("verify before promote: %w", err)
+		}
 		if f.Size > SinglePartLimit {
-			err = s.multipartCopy(ctx, src, dst, f.Size, etags[f.Path])
+			err = s.multipartCopy(ctx, src, dst, f.Size, etag)
 		} else {
 			_, err = s.S3.CopyObject(ctx, &s3.CopyObjectInput{
 				Bucket: aws.String(s.Bucket), Key: aws.String(dst),
-				CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etagPtr(etags[f.Path]),
+				CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etag,
 			})
 		}
 		if err != nil {
@@ -269,6 +315,23 @@ func (s *Store) SetCurrent(ctx context.Context, slug, commit string) error {
 		return err
 	}
 	return s.putText(ctx, s.currentKey(slug), []byte(commit))
+}
+
+// Revisions returns the commits of slug that carry a manifest, sorted.
+func (s *Store) Revisions(ctx context.Context, slug string) ([]string, error) {
+	keys, err := s.listKeys(ctx, kmaws.ModelLibraryModelsPrefix+slug+"/")
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, k := range keys {
+		parts := strings.SplitN(strings.TrimPrefix(k, kmaws.ModelLibraryModelsPrefix+slug+"/"), "/", 2)
+		if len(parts) == 2 && parts[1] == kmaws.ModelLibraryManifestFile {
+			out = append(out, parts[0])
+		}
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // Manifest reads a revision's manifest.
@@ -365,7 +428,7 @@ func (s *Store) Remove(ctx context.Context, slug, commit string) error {
 
 // multipartCopy copies a >5 GB object with UploadPartCopy over CopyPartSize
 // byte ranges, aborting the upload on any failure.
-func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, etag string) error {
+func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, etag *string) error {
 	cu, err := s.S3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
 		Bucket: aws.String(s.Bucket), Key: aws.String(dst),
 	})
@@ -385,7 +448,7 @@ func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, 
 		}
 		out, err := s.S3.UploadPartCopy(ctx, &s3.UploadPartCopyInput{
 			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
-			PartNumber: aws.Int32(n), CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etagPtr(etag),
+			PartNumber: aws.Int32(n), CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etag,
 			CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),
 		})
 		if err != nil {

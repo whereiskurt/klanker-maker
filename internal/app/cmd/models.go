@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"regexp"
@@ -175,6 +176,60 @@ func hfToken(ctx context.Context, sopsFile string) (string, error) {
 	return modelsSOPSDecryptFunc(ctx, sopsFile)
 }
 
+// reportRemovedStaged names staged objects RepairIncoming deleted.
+func reportRemovedStaged(out io.Writer, removed []string) {
+	for _, r := range removed {
+		fmt.Fprintf(out, "Deleted a bad staged object (will re-mirror): %s\n", r)
+	}
+}
+
+// addAgainstStored checks the revisions already stored under slug. A revision
+// of a different repo means --name collides: refuse. A stored revision of this
+// commit means nothing to mirror: apply --set-current (or set current when the
+// model has none, as Promote would) and report done=true.
+func addAgainstStored(ctx context.Context, out io.Writer, store *modellib.Store, slug string, snap hfhub.Snapshot, setCurrent bool) (bool, error) {
+	revs, err := store.Revisions(ctx, slug)
+	if err != nil {
+		return false, fmt.Errorf("list stored revisions of %s: %w", slug, err)
+	}
+	stored := false
+	for _, c := range revs {
+		m, err := store.Manifest(ctx, slug, c)
+		if err != nil {
+			return false, fmt.Errorf("read manifest %s/%s: %w", slug, c, err)
+		}
+		if !strings.EqualFold(m.Repo, snap.Repo) {
+			return false, fmt.Errorf("library name %q already holds %s (commit %s); refusing to store %s under it — pick a different --name",
+				slug, m.Repo, c, snap.Repo)
+		}
+		if c == snap.Commit {
+			stored = true
+		}
+	}
+	if !stored {
+		return false, nil
+	}
+	fmt.Fprintf(out, "%s@%s is already stored at s3://%s/%s%s/%s/ (nothing to mirror).\n",
+		snap.Repo, snap.Commit, store.Bucket, kmaws.ModelLibraryModelsPrefix, slug, snap.Commit)
+	cur, err := store.Current(ctx, slug)
+	if err != nil {
+		return true, err
+	}
+	switch {
+	case cur == snap.Commit:
+		fmt.Fprintf(out, "current is %s\n", cur)
+	case setCurrent || cur == "":
+		if err := store.SetCurrent(ctx, slug, snap.Commit); err != nil {
+			return true, err
+		}
+		fmt.Fprintf(out, "current -> %s\n", snap.Commit)
+	default:
+		fmt.Fprintf(out, "current stays at %s. Switch with: km models use %s %s\n", cur, slug, snap.Commit)
+	}
+	fmt.Fprintf(out, "Serve it on a box: km-serve %s\n", slug)
+	return true, nil
+}
+
 func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsAddOpts) error {
 	ctx := ctxOf(cmd)
 	out := cmd.OutOrStdout()
@@ -203,6 +258,17 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 	if err != nil {
 		return err
 	}
+
+	store, err := modelsStore(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	// What the library already holds under this name: refuse a --name that
+	// another repo owns, and skip all mirroring for a commit already stored.
+	if done, err := addAgainstStored(ctx, out, store, slug, snap, o.setCurrent); err != nil || done {
+		return err
+	}
+
 	var total int64
 	var nSmall int
 	for _, f := range snap.Files {
@@ -244,11 +310,6 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 	}
 	hf := NewHFClientFunc(token)
 
-	store, err := modelsStore(ctx, cfg)
-	if err != nil {
-		return err
-	}
-
 	// 4. Small files: laptop fetches from HF, checks git blob id, hashes, writes final.
 	smallSHA := map[string]string{}
 	for _, f := range snap.Files {
@@ -272,11 +333,14 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 		fmt.Fprintf(out, "Stored %d small files.\n", nSmall)
 	}
 
-	// 5. Resume: what is already staged and verified in incoming/?
-	missing, err := store.VerifyIncoming(ctx, slug, snap)
+	// 5. Resume: what is already staged and verified in incoming/? A staged
+	// object that fails verification is deleted and re-mirrored (otherwise one
+	// bad upload wedges every retry); Promote below re-verifies and stays fatal.
+	missing, removed, err := store.RepairIncoming(ctx, slug, snap)
 	if err != nil {
 		return fmt.Errorf("check staged files: %w", err)
 	}
+	reportRemovedStaged(out, removed)
 
 	// 6. Mirror the missing large files on a box.
 	if len(missing) > 0 {
@@ -304,9 +368,10 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 		if err := runMirrorOnBox(ctx, ssmc, inst, script, out); err != nil {
 			return err
 		}
-		if missing, err = store.VerifyIncoming(ctx, slug, snap); err != nil {
+		if missing, removed, err = store.RepairIncoming(ctx, slug, snap); err != nil {
 			return fmt.Errorf("verify staged files: %w", err)
 		}
+		reportRemovedStaged(out, removed)
 		if len(missing) > 0 {
 			return fmt.Errorf("the mirror finished but %d files are not staged: %s; re-run km models add to resume", len(missing), strings.Join(missing, ", "))
 		}
@@ -497,7 +562,17 @@ func newModelsShowCmd(cfg *config.Config) *cobra.Command {
 			}
 			enc := json.NewEncoder(cmd.OutOrStdout())
 			enc.SetIndent("", "  ")
-			return enc.Encode(m)
+			if err := enc.Encode(m); err != nil {
+				return err
+			}
+			// Files over 5 GiB carry no S3 full-object checksum: promotion
+			// checked their size only. Say so (stderr, so stdout stays JSON).
+			for _, f := range m.Files {
+				if f.Verify == modellib.VerifyServe {
+					fmt.Fprintf(cmd.ErrOrStderr(), "note: %s (%s) is size-checked at promotion and hashed by km-serve at serve time\n", f.Path, gb(f.Size))
+				}
+			}
+			return nil
 		},
 	}
 	c.Flags().StringVar(&revision, "revision", "", "commit to show (default: current)")

@@ -578,3 +578,129 @@ func TestModelsRm_RequiresConfirmation(t *testing.T) {
 		}
 	}
 }
+
+// ---- re-add / --name collision / bad staged object ---------------------
+
+// Re-adding a commit already promoted does no HF fetch and no box work; it
+// says so and applies --set-current.
+func TestModelsAdd_AlreadyStoredSkipsMirror(t *testing.T) {
+	r := testRepo()
+	h := newModelsHarness(t, r)
+	if out, err := h.run(t, "", "add", "org/model", "--yes"); err != nil {
+		t.Fatalf("first add: %v\n%s", err, out)
+	}
+	// Another commit becomes current; then re-add the first one.
+	other := "ffffffffffffffffffffffffffffffffffffffff"
+	seedModel(h.s3, "org--model", other, true)
+	h.hf.fetched, h.box.mirrored, h.ssmN = nil, nil, 0
+	nEvents := len(h.s3.events)
+
+	out, err := h.run(t, "", "add", "org/model", "--yes")
+	if err != nil {
+		t.Fatalf("re-add: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "already stored") || !strings.Contains(out, "current stays at "+other) {
+		t.Errorf("output:\n%s", out)
+	}
+	if len(h.hf.fetched) != 0 || h.ssmN != 0 || len(h.box.mirrored) != 0 {
+		t.Errorf("re-add did work: fetched=%v ssm=%d mirrored=%v", h.hf.fetched, h.ssmN, h.box.mirrored)
+	}
+	for _, e := range h.s3.events[nEvents:] {
+		if strings.HasPrefix(e, "put:") || strings.HasPrefix(e, "copy:") || strings.HasPrefix(e, "delete:") {
+			t.Errorf("re-add wrote to S3: %s", e)
+		}
+	}
+
+	out, err = h.run(t, "", "add", "org/model", "--yes", "--set-current")
+	if err != nil {
+		t.Fatalf("re-add --set-current: %v\n%s", err, out)
+	}
+	if got := string(h.s3.objs[kmaws.ModelLibraryModelsPrefix+"org--model/current"].data); got != testModelCommit {
+		t.Errorf("current = %s, want %s", got, testModelCommit)
+	}
+	if h.ssmN != 0 {
+		t.Error("--set-current re-add did box work")
+	}
+}
+
+// --name that another repo already owns is refused, naming both repos, before
+// any file is written.
+func TestModelsAdd_NameCollisionRefused(t *testing.T) {
+	h := newModelsHarness(t, testRepo())
+	m := modellib.Manifest{Repo: "someone/else", Commit: "aaaa"}
+	b, _ := json.Marshal(m)
+	h.s3.put(kmaws.ModelLibraryModelsPrefix+"short/aaaa/"+kmaws.ModelLibraryManifestFile, b)
+	nEvents := len(h.s3.events)
+
+	out, err := h.run(t, "", "add", "org/model", "--yes", "--name", "short")
+	if err == nil || !strings.Contains(err.Error(), "someone/else") || !strings.Contains(err.Error(), "org/model") {
+		t.Fatalf("want refusal naming both repos, got %v\n%s", err, out)
+	}
+	if h.ssmN != 0 || len(h.hf.fetched) != 0 {
+		t.Error("refused add still did work")
+	}
+	for _, e := range h.s3.events[nEvents:] {
+		if strings.HasPrefix(e, "put:") {
+			t.Errorf("refused add wrote %s", e)
+		}
+	}
+}
+
+// A staged object with a wrong checksum is deleted, re-mirrored by the box,
+// and the add then promotes (instead of failing verification forever).
+func TestModelsAdd_BadStagedObjectIsDeletedAndRemirrored(t *testing.T) {
+	r := testRepo()
+	h := newModelsHarness(t, r)
+	bad := "model-00001-of-00002.safetensors"
+	h.s3.put(incomingKey(r, bad), []byte("corrupt-bytes"))
+	h.s3.put(incomingKey(r, "model-00002-of-00002.safetensors"), r.files["model-00002-of-00002.safetensors"])
+
+	out, err := h.run(t, "", "add", "org/model", "--yes")
+	if err != nil {
+		t.Fatalf("add: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "Deleted a bad staged object") || !strings.Contains(out, bad) {
+		t.Errorf("output should report the deleted object:\n%s", out)
+	}
+	if h.s3.firstIndex("delete:"+incomingKey(r, bad)) < 0 {
+		t.Error("bad staged object was not deleted")
+	}
+	if strings.Join(h.box.mirrored, ",") != bad {
+		t.Errorf("box should re-mirror only the bad shard, got %v", h.box.mirrored)
+	}
+	got := h.s3.objs[modelKey(r, bad)]
+	if got == nil || string(got.data) != string(r.files[bad]) {
+		t.Fatal("re-mirrored shard not promoted with the right bytes")
+	}
+}
+
+// show marks files whose verification is deferred to km-serve, on stderr.
+func TestModelsShow_MarksServeVerifiedFiles(t *testing.T) {
+	h := newModelsHarness(t, testRepo())
+	m := modellib.Manifest{Repo: "org/model", Commit: "aaaa", Files: []modellib.ManifestFile{
+		{Path: "big.safetensors", Size: 6 << 30, Verify: modellib.VerifyServe},
+		{Path: "small.safetensors", Size: 1 << 20, Verify: modellib.VerifyS3},
+	}}
+	b, _ := json.Marshal(m)
+	h.s3.put(kmaws.ModelLibraryModelsPrefix+"org--model/aaaa/"+kmaws.ModelLibraryManifestFile, b)
+	h.s3.put(kmaws.ModelLibraryModelsPrefix+"org--model/current", []byte("aaaa"))
+
+	c := NewModelsCmd(h.cfg)
+	var stdout, stderr bytes.Buffer
+	c.SetOut(&stdout)
+	c.SetErr(&stderr)
+	c.SetArgs([]string{"show", "org--model"})
+	if err := c.ExecuteContext(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var back modellib.Manifest
+	if err := json.Unmarshal(stdout.Bytes(), &back); err != nil {
+		t.Fatalf("stdout is not pure JSON: %v\n%s", err, stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "big.safetensors") || !strings.Contains(stderr.String(), "hashed by km-serve at serve time") {
+		t.Errorf("stderr: %q", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "small.safetensors") {
+		t.Errorf("S3-verified file marked: %q", stderr.String())
+	}
+}

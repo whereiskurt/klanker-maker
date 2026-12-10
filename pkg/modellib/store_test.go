@@ -298,7 +298,7 @@ func bigManifest() Manifest {
 
 func TestPromote_LargeFileUsesMultipartCopy(t *testing.T) {
 	f := newFake()
-	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{size: 6 << 30}
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{etag: "e-big", size: 6 << 30}
 	if _, err := newStore(f).Promote(context.Background(), slug, bigManifest(), false); err != nil {
 		t.Fatal(err)
 	}
@@ -323,7 +323,7 @@ func TestPromote_LargeFileUsesMultipartCopy(t *testing.T) {
 
 func TestPromote_MultipartCopyFailureAborts(t *testing.T) {
 	f := newFake()
-	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{size: 6 << 30}
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{etag: "e-big", size: 6 << 30}
 	f.failPart = 3
 	st := newStore(f)
 	_, err := st.Promote(context.Background(), slug, bigManifest(), false)
@@ -397,5 +397,95 @@ func TestPutSmallFile_WritesFinalKeyAndPromoteSkipsIt(t *testing.T) {
 	}
 	if f.copies != 0 {
 		t.Fatal("small file copied")
+	}
+}
+
+// A staged object with a wrong checksum is deleted and reported missing by
+// RepairIncoming (so the add flow re-mirrors it), while VerifyIncoming and
+// Promote stay fatal on it.
+func TestRepairIncoming_DeletesMismatchAndReportsMissing(t *testing.T) {
+	ctx := context.Background()
+	f := newFake()
+	s := snap("c1", []byte("one"), []byte("two"))
+	stage(f, "c1", "a.bin", []byte("one"))
+	stage(f, "c1", "b.bin", []byte("TWO")) // wrong bytes
+	st := newStore(f)
+
+	if _, err := st.VerifyIncoming(ctx, slug, s); err == nil {
+		t.Fatal("VerifyIncoming must stay fatal on a mismatch")
+	}
+	missing, removed, err := st.RepairIncoming(ctx, slug, s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(missing) != 1 || missing[0] != "b.bin" {
+		t.Fatalf("missing=%v", missing)
+	}
+	if len(removed) != 1 || !strings.Contains(removed[0], "b.bin: checksum mismatch") {
+		t.Fatalf("removed=%v", removed)
+	}
+	if _, ok := f.objs["incoming/"+slug+"/c1/b.bin"]; ok {
+		t.Fatal("bad staged object not deleted")
+	}
+	if _, ok := f.objs["incoming/"+slug+"/c1/a.bin"]; !ok {
+		t.Fatal("good staged object deleted")
+	}
+}
+
+func TestRepairIncoming_LargeSizeMismatchDeleted(t *testing.T) {
+	f := newFake()
+	big := int64(6) << 30
+	s := hfhub.Snapshot{Repo: "o/m", Commit: "c1", Files: []hfhub.File{{Path: "big.bin", Size: big, LFS: true, SHA256: hexOf([]byte("x"))}}}
+	f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{etag: "e", size: big - 1}
+	missing, removed, err := newStore(f).RepairIncoming(context.Background(), slug, s)
+	if err != nil || len(missing) != 1 || len(removed) != 1 || !strings.Contains(removed[0], "size mismatch") {
+		t.Fatalf("missing=%v removed=%v err=%v", missing, removed, err)
+	}
+}
+
+func TestPromote_MismatchStaysFatal(t *testing.T) {
+	f := newFake()
+	m := promoteSetup(f, "c1", []byte("one"))
+	f.objs["incoming/"+slug+"/c1/a.bin"].cksum = "AAAA"
+	if _, err := newStore(f).Promote(context.Background(), slug, m, false); err == nil || !strings.Contains(err.Error(), "checksum mismatch") {
+		t.Fatalf("err=%v", err)
+	}
+	if f.copies != 0 || len(f.deletes) != 0 {
+		t.Fatalf("copies=%d deletes=%v", f.copies, f.deletes)
+	}
+}
+
+// An empty ETag must never become an unconditional copy.
+func TestPromote_EmptyETagRefuses(t *testing.T) {
+	for _, big := range []bool{false, true} {
+		f := newFake()
+		var m Manifest
+		if big {
+			f.objs["incoming/"+slug+"/c1/big.bin"] = &obj{size: 6 << 30}
+			m = bigManifest()
+		} else {
+			m = promoteSetup(f, "c1", []byte("one"))
+			f.objs["incoming/"+slug+"/c1/a.bin"].etag = ""
+		}
+		_, err := newStore(f).Promote(context.Background(), slug, m, false)
+		if err == nil || !strings.Contains(err.Error(), "no ETag") {
+			t.Fatalf("big=%v err=%v", big, err)
+		}
+		if f.copies != 0 || len(f.ranges) != 0 || f.completes != 0 {
+			t.Fatalf("big=%v copied anyway: copies=%d parts=%d", big, f.copies, len(f.ranges))
+		}
+	}
+}
+
+func TestRevisions_ListsManifestCommits(t *testing.T) {
+	f := newFake()
+	f.objs["models/"+slug+"/c2/km-manifest.json"] = &obj{}
+	f.objs["models/"+slug+"/c1/km-manifest.json"] = &obj{}
+	f.objs["models/"+slug+"/c3/a.bin"] = &obj{} // no manifest: failed promote
+	f.objs["models/"+slug+"/current"] = &obj{}
+	f.objs["models/"+slug+"x/c9/km-manifest.json"] = &obj{} // sibling slug
+	got, err := newStore(f).Revisions(context.Background(), slug)
+	if err != nil || strings.Join(got, ",") != "c1,c2" {
+		t.Fatalf("got %v err %v", got, err)
 	}
 }
