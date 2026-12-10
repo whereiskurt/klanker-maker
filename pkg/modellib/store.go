@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -451,7 +452,9 @@ func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, 
 		return err
 	}
 	abort := func() {
-		_, _ = s.S3.AbortMultipartUpload(context.WithoutCancel(ctx), &s3.AbortMultipartUploadInput{
+		actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer acancel()
+		_, _ = s.S3.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{
 			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
 		})
 	}

@@ -186,7 +186,7 @@ func interruptedAddErr(ctx context.Context, err error) error {
 	if errors.As(err, &mi) {
 		return err
 	}
-	return fmt.Errorf("interrupted; re-run km models add to resume (staged files are kept): %w", err)
+	return fmt.Errorf("interrupted; re-run km models add to resume; anything already staged or promoted is kept: %w", err)
 }
 
 // hfToken returns HF_TOKEN from the environment, else from the SOPS file

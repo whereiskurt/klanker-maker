@@ -115,7 +115,12 @@ func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script stri
 	enc := base64.StdEncoding.EncodeToString([]byte(script))
 	// One root-owned 0700 dir per run: nothing predictable under /tmp.
 	launch := fmt.Sprintf(`D=$(mktemp -d /tmp/km-mirror.XXXXXXXX) || exit 1; echo %s | base64 -d > "$D/run.sh" && echo "DIR:$D" && (KM_MIRROR_PROGRESS="$D/progress" KM_MIRROR_WORK="$D/work" setsid bash -c 'trap "rm -rf -- \"\$4\" \"\$1\"" EXIT; bash "$1" > "$2" 2>&1; echo $? > "$3"' _ "$D/run.sh" "$D/log" "$D/rc" "$D/work" </dev/null >/dev/null 2>&1 & echo $! > "$D/pid")`, enc)
-	out, err := sendSSMAndWait(ctx, ssm, instanceID, "bash -c "+shq(launch))
+	// The launch runs to completion even if ctx is cancelled mid-call: once
+	// SendCommand is out the job may be running, and only a parsed run dir
+	// arms the kill below. A Ctrl-C here is honoured right after the parse.
+	lctx, lcancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+	out, err := sendSSMAndWait(lctx, ssm, instanceID, "bash -c "+shq(launch))
+	lcancel()
 	if err != nil {
 		return fmt.Errorf("start mirror on box: %w", err)
 	}
@@ -149,6 +154,9 @@ func runMirrorOnBox(ctx context.Context, ssm SSMSendAPI, instanceID, script stri
 			}
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return err // the deferred kill stops the job and sets the interrupted error
+	}
 	last := ""
 	errs := 0
 	for {

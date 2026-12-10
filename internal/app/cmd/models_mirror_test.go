@@ -243,14 +243,18 @@ func TestPickMirrorBox(t *testing.T) {
 }
 
 type mirrorFakeSSM struct {
-	cmds  []string
-	out   []string // stdout for successive commands
-	n     int
-	onGet func()
+	cmds   []string
+	out    []string // stdout for successive commands
+	n      int
+	onGet  func()
+	onSend func() // called on the first SendCommand (the launch)
 }
 
 func (f *mirrorFakeSSM) SendCommand(_ context.Context, in *ssm.SendCommandInput, _ ...func(*ssm.Options)) (*ssm.SendCommandOutput, error) {
 	f.cmds = append(f.cmds, in.Parameters["commands"][0])
+	if f.onSend != nil && len(f.cmds) == 1 {
+		f.onSend()
+	}
 	return &ssm.SendCommandOutput{Command: &ssmtypes.Command{CommandId: awssdk.String("c")}}, nil
 }
 func (f *mirrorFakeSSM) GetCommandInvocation(_ context.Context, _ *ssm.GetCommandInvocationInput, _ ...func(*ssm.Options)) (*ssm.GetCommandInvocationOutput, error) {
@@ -345,5 +349,23 @@ func TestModelsSignalContext_SIGINTCancels(t *testing.T) {
 	case <-ctx.Done():
 	case <-time.After(5 * time.Second):
 		t.Fatal("SIGINT did not cancel the context")
+	}
+}
+
+// Ctrl-C while the launch is in flight: the job may already be running, so the
+// launch still completes, its run dir arms the kill, and the kill is sent.
+func TestRunMirror_CancelDuringLaunchStillKillsJob(t *testing.T) {
+	old := mirrorPollInterval
+	mirrorPollInterval = time.Hour
+	defer func() { mirrorPollInterval = old }()
+	ctx, cancel := context.WithCancel(context.Background())
+	f := &mirrorFakeSSM{out: []string{"DIR:/tmp/km-mirror.AbCd1234\n", ""}, onSend: cancel}
+	err := runMirrorOnBox(ctx, f, "i-1", "echo hi", io.Discard)
+	var mi *mirrorInterruptedError
+	if !errors.As(err, &mi) || !mi.stopped {
+		t.Fatalf("want stopped interrupt error, got %v", err)
+	}
+	if len(f.cmds) != 2 || !strings.Contains(f.cmds[1], "kill -TERM") || !strings.Contains(f.cmds[1], "/tmp/km-mirror.AbCd1234") {
+		t.Fatalf("no kill for the launched job: %v", f.cmds)
 	}
 }
