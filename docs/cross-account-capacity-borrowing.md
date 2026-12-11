@@ -28,7 +28,11 @@ Phase 125. Nothing about this feature is GPU-specific — the launcher role's
   tables, Lambdas, bridges, or SES setup in the linked account. `km list`, budget metering,
   Slack/GitHub/HackerOne bridges, and email all continue to operate against the home
   account only.
-- **No multi-region support.** A link is single-region, matching the rest of km.
+- **A link is single-region; an account can hold several links.** Each link
+  targets one region. To borrow capacity from the same account in a second
+  region, enroll a second link (`km account add mgmt-use2 --region us-east-2
+  ...`). Links enrolled since `gpu-launcher-account` v1.1.0 carry the link
+  name in every resource name; see [Several links in one account](#several-links-in-one-account).
 - **No home-account metering on a linked box.** A linked sandbox's Bedrock calls (if
   `--enable-bedrock` was set at enrollment) are **not** metered into the home account's
   budget tables — this is explicit and documented, not an oversight.
@@ -194,6 +198,34 @@ flag (`--account-id`, `--launcher-arn`, `--box-role-arn`, `--region`, `--subnet`
 has no `--az` flag, so a link registered this way needs `availabilityZones` filled in by
 hand before it satisfies the create-path's subnet/AZ length-parity check. The primary
 `--from-fragment` path is always fully populated.
+
+### Several links in one account
+
+`gpu-launcher-account` v1.0.0 named its resources per account
+(`{prefix}-gpu-launcher`, `{prefix}-gpu-box`, `{prefix}-results-<account-id>`),
+and the launcher policy is pinned to the link's region, so a target account
+could hold one link in one region. A second `km account add` into the same
+account failed with `EntityAlreadyExists` on the launcher role and
+`BucketAlreadyOwnedByYou` on the results bucket, after its network had already
+been built.
+
+Since v1.1.0 a new link's names carry its link name:
+`km-gpu-launcher-mgmt-use2`, `km-gpu-box-mgmt-use2`,
+`km-results-<account-id>-mgmt-use2`. So one account can hold a link per region,
+or several in one region. Because the name lands in IAM and S3 names, a new
+link's name must be 1–24 lowercase letters, digits or dashes; `km account add`
+rejects anything else before touching AWS.
+
+**Links enrolled under v1.0.0 keep their names.** `km account add --force` and
+`km account rm` recognise one by its recorded launcher role ARN, which ends in
+exactly `role/{prefix}-gpu-launcher`, and render the unit with an empty suffix.
+v1.1.0 with an empty suffix produces v1.0.0's names exactly, so the old link
+moves onto v1.1.0 with no resource replaced. It still occupies the
+unsuffixed names, so it never collides with a new link.
+
+The home side needs nothing: the create-handler and ttl-handler
+`sts:AssumeRole` grants, the artifacts-bucket grant and the create path all
+read role ARNs from each link's record, never from a naming pattern.
 
 ### `km account list` / `km account rm`
 
