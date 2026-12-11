@@ -50,6 +50,16 @@ locals {
   # local avoids the heredoc dedent machinery entirely. Empty (nothing
   # rendered at all) whenever launch_account is empty.
   assume_role_block = local.launch_account != "" ? "\n  assume_role {\n    role_arn    = \"${local.svc_config.locals.launcher_role_arn}\"\n    external_id = \"${local.svc_config.locals.launcher_external_id}\"\n  }" : ""
+
+  # The provider region. A launch through a capacity link runs in the LINK's
+  # region, which the compiler writes into service.hcl as region_full (km create
+  # resolves it from the link record). Reading the install's site region here
+  # instead sent every cross-region linked launch to the wrong region: a
+  # us-east-2 link applied against us-east-1 and failed with InvalidAMIID /
+  # "The zone 'us-east-2a' does not exist" (found live 2026-12-11; Phase 126's
+  # UAT only ever used a link in the home region). Without a link this is still
+  # root's own expression, so the dormant render stays byte-identical.
+  provider_region = local.launch_account != "" ? local.svc_config.locals.region_full : local.site_vars.locals.region.full
 }
 
 # Include root terragrunt.hcl (remote_state + provider generation)
@@ -99,10 +109,11 @@ remote_state {
 # a conditional role-assumption block, guarded on local.launch_account being
 # non-empty. Losing any of root's original contents here would silently
 # affect every sandbox, not just cross-account ones (see infra/live/root.hcl
-# for the block being overridden). The region expression deliberately reads
-# local.site_vars.locals.region.full (root's own expression), NOT
-# local.svc_config.locals.region_full, so the dormant (no launch account)
-# render is provably identical to what root alone would have generated.
+# for the block being overridden). The region is local.provider_region: root's
+# own expression (local.site_vars.locals.region.full) when there is no launch
+# account, so the dormant render is provably identical to what root alone
+# would have generated, and the link's region (service.hcl region_full) when
+# there is one.
 # The state backend stays in the home account by design (see remote_state
 # override above, untouched) -- only the provider crosses accounts.
 generate "provider" {
@@ -126,7 +137,7 @@ generate "provider" {
     }
 
     provider "aws" {
-      region = "${local.site_vars.locals.region.full}"${local.assume_role_block}
+      region = "${local.provider_region}"${local.assume_role_block}
 
       default_tags {
         tags = {
