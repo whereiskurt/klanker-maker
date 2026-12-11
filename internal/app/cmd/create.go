@@ -911,6 +911,12 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 	if cfg.ArtifactsBucket != "" {
 		os.Setenv("KM_ARTIFACTS_BUCKET", cfg.ArtifactsBucket)
 	}
+	// Model library: exported only when the box can read it (bucket exists;
+	// a linked launch's link is on gpu-launcher-account >= v1.2.0). The bucket
+	// is chosen by launch region (replica_regions); the region is resolved
+	// here without its warning, which Step 6 prints.
+	libRegion, _ := resolveLaunchRegion(resolvedProfile.Spec.Runtime.Region, launchTarget)
+	applyModelLibraryExportForLaunch(ctx, cfg, libRegion, launchTarget, awsCfg, os.Stderr)
 	if cfg.Route53ZoneID != "" {
 		os.Setenv("KM_ROUTE53_ZONE_ID", cfg.Route53ZoneID)
 	}
@@ -2069,7 +2075,10 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 	// Step 12c: Deploy per-sandbox budget-enforcer Lambda + EventBridge schedule.
 	// Non-fatal: consistent with the "km create budget init is non-fatal" pattern
 	// established in Phase 06-06. Sandbox is provisioned even if enforcer deploy fails.
-	if artifacts.BudgetEnforcerHCL != "" {
+	if artifacts.BudgetEnforcerHCL != "" && launchTarget != nil {
+		fmt.Fprintf(os.Stderr, "  - Budget enforcer skipped: %s\n", budgetEnforcerLinkedNote(launchTarget.LinkName))
+	}
+	if shouldDeployBudgetEnforcer(artifacts.BudgetEnforcerHCL, launchTarget) {
 		budgetEnforcerDir := filepath.Join(sandboxDir, "budget-enforcer")
 		if mkErr := os.MkdirAll(budgetEnforcerDir, 0o755); mkErr != nil {
 			log.Warn().Err(mkErr).Str("sandbox_id", sandboxID).
@@ -3039,6 +3048,10 @@ func runCreateRemote(cfg *config.Config, profilePath string, onDemand bool, noBe
 		}
 	}
 
+	// Model library: same decision as the local path (the create-handler re-runs
+	// it), so this compile and the remote one agree.
+	applyModelLibraryExportForLaunch(ctx, cfg, region, launchTarget, awsCfg, os.Stderr)
+
 	// Step 7: Compile profile into artifacts
 	artifacts, err := compiler.Compile(resolvedProfile, sandboxID, onDemand, network, remoteAmiBDMDevices)
 	if err != nil {
@@ -3906,4 +3919,20 @@ func profileLimitsToQuotaCreate(p *profile.SandboxProfile) quota.Limits {
 	addAction(quota.ActionSlackPost, ls.SlackPost)
 	addAction(quota.ActionH1Comment, ls.H1Comment)
 	return out
+}
+
+// shouldDeployBudgetEnforcer reports whether km create deploys the per-sandbox
+// budget-enforcer Lambda. Not for a capacity-link launch: the enforcer is a
+// home-account Lambda that stops the sandbox's instance and revokes its home IAM
+// role, and a linked sandbox has neither — it runs as the link's pre-baked box
+// role in another account. Deploying it anyway failed every linked create with
+// "MalformedPolicyDocument: Resource must be in ARN format" (the empty role ARN),
+// leaving a half-built Lambda role (found live 2026-12-11). Budget metering is
+// already documented as unsupported on linked boxes.
+func shouldDeployBudgetEnforcer(hcl string, target *LaunchTarget) bool {
+	return hcl != "" && target == nil
+}
+
+func budgetEnforcerLinkedNote(link string) string {
+	return fmt.Sprintf("capacity-link launches (%s) run in another account, where the home budget enforcer cannot stop the instance or revoke its role; see docs/cross-account-capacity-borrowing.md", link)
 }

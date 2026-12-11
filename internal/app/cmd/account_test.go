@@ -803,6 +803,11 @@ func TestAccountAdd_LinkFragment(t *testing.T) {
 	if frag.StateBucket == "" || frag.LockTable == "" || frag.StateKey == "" {
 		t.Errorf("link fragment missing state backend fields: %+v", frag)
 	}
+	// The fragment records the gpu-launcher-account version applied, which
+	// gates the model-library export on linked launches.
+	if frag.GPULauncherModuleVersion != "v1.2.0" {
+		t.Errorf("link fragment gpu_launcher_module_version = %q, want v1.2.0", frag.GPULauncherModuleVersion)
+	}
 
 	// No local Terraform state anywhere.
 	unitDir := filepath.Join(home, ".km", "account-links", "mgmt-gpu")

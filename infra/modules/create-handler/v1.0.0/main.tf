@@ -80,6 +80,31 @@ module "km_operator_policy" {
   capacity_table_name       = var.capacity_table_name
 }
 
+# Model library: km create HeadBuckets the library before telling a box about
+# it (an export the box cannot honour takes vLLM down). HeadBucket needs
+# s3:ListBucket on the bucket; without it every remote create would withhold the
+# library. Bucket-level only — no object access. The resource covers this
+# install's library buckets in every region (the primary and any
+# model_library.replica_regions replica, {prefix}-models-{account}-{label}), so
+# a remote create can HeadBucket the replica its launch region selects.
+resource "aws_iam_role_policy" "model_library_head" {
+  count = var.model_library_bucket != "" ? 1 : 0
+  name  = "${var.resource_prefix}-create-handler-model-library"
+  role  = aws_iam_role.create_handler.id
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Sid      = "ModelLibraryHeadBucket"
+        Effect   = "Allow"
+        Action   = ["s3:ListBucket"]
+        Resource = "arn:aws:s3:::${var.resource_prefix}-models-${data.aws_caller_identity.current.account_id}-*"
+      }
+    ]
+  })
+}
+
 # ============================================================
 # Lambda function: create-handler (container image, arm64)
 # ============================================================
@@ -128,6 +153,10 @@ resource "aws_lambda_function" "create_handler" {
       # resource_prefix install.
       KM_SANDBOX_TABLE_NAME = var.sandbox_table_name
       KM_IDENTITIES_TABLE   = var.identities_table_name
+
+      # Model library: create compiles the ec2spot grant + identity export from
+      # this, after a HeadBucket (aws_iam_role_policy.model_library_head) confirms it exists.
+      KM_MODEL_LIBRARY_BUCKET = var.model_library_bucket
     }
   }
 

@@ -10,6 +10,7 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
 	kmaws "github.com/whereiskurt/klanker-maker/pkg/aws"
+	"github.com/whereiskurt/klanker-maker/pkg/modellib"
 )
 
 // testFailFastAWSConfig returns a minimal aws.Config whose credential provider
@@ -68,6 +69,23 @@ func TestMain(m *testing.M) {
 	// test byte-identical. Tests exercising the sync override this locally
 	// (save/restore).
 	NewSharedCredStoreFunc = func(context.Context, *config.Config) (*sharedCredStore, error) { return nil, nil }
+
+	// Model library export decision: no S3 in tests (nil ⇒ no export).
+	newModelLibraryHeader = func(awssdk.Config) modelLibraryBucketHeader { return nil }
+
+	// km models: every external dependency fails loudly unless a test installs
+	// a fake (no AWS, no Hugging Face, no sops).
+	NewModelLibraryS3Func = func(context.Context, *config.Config) (modellib.S3API, error) {
+		return nil, errors.New("test: model library S3 not faked")
+	}
+	NewHFClientFunc = func(string) modelsHF { return testNoHF{} }
+	NewMirrorSSMFunc = func(context.Context, *config.Config) (SSMSendAPI, error) {
+		return nil, errors.New("test: mirror SSM not faked")
+	}
+	ListModelBoxesFunc = func(context.Context, *config.Config) ([]kmaws.SandboxRecord, map[string]string, error) {
+		return nil, nil, errors.New("test: sandbox listing not faked")
+	}
+	modelsSOPSDecryptFunc = func(context.Context, string) (string, error) { return "", errors.New("test: sops not faked") }
 
 	// km-volumes state: km status asks the box over SSM only in production.
 	statusVolumeStateLookup = func(context.Context, *kmaws.SandboxRecord) *volumesState { return nil }

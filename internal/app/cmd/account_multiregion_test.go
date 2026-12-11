@@ -55,8 +55,8 @@ func TestAccountAdd_NewLinkSuffixesNamesWithLinkName(t *testing.T) {
 	if got := renderedSuffix(t, hcl); got != "-mgmt-use2" {
 		t.Errorf("name_suffix = %q, want %q", got, "-mgmt-use2")
 	}
-	if !strings.Contains(hcl, filepath.Join("gpu-launcher-account", "v1.1.0")) {
-		t.Errorf("new link must render against gpu-launcher-account v1.1.0:\n%s", hcl)
+	if !strings.Contains(hcl, filepath.Join("gpu-launcher-account", "v1.2.0")) {
+		t.Errorf("new link must render against gpu-launcher-account v1.2.0:\n%s", hcl)
 	}
 }
 

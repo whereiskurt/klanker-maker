@@ -242,6 +242,8 @@ func writeLinkFragment(t *testing.T, home, name string) cmd.AccountLinkFragment 
 		StateBucket:       cmd.LinkStateBucketName("km", "555566667777", "use1"),
 		LockTable:         cmd.LinkLockTableName("km", "use1"),
 		StateKey:          cmd.LinkStateKey(name),
+
+		GPULauncherModuleVersion: "v1.2.0",
 	}
 	dir := filepath.Join(home, ".km", "account-links")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -1101,5 +1103,41 @@ func TestAccountRm_ParameterAlreadyGone_StillSucceeds(t *testing.T) {
 
 	if err := cmd.RunAccountRm(cfg, baseRmOpts("mgmt-gpu"), repoRoot, strings.NewReader(""), &discardWriter{}); err != nil {
 		t.Fatalf("RunAccountRm must tolerate an already-deleted parameter: %v", err)
+	}
+}
+
+// The link record carries the gpu-launcher-account version from the fragment
+// to km-config.yaml, and it survives a real config.Load of the written file.
+func TestAccountRegister_PersistsGPULauncherModuleVersion(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	writeLinkFragment(t, home, "mgmt-gpu")
+
+	s3c := &mockArtifactsPolicyS3{}
+	ssmc := &mockAccountSSM{}
+	installAccountRegisterSeams(t, s3c, ssmc, registerHomeCaller)
+
+	repoRoot := t.TempDir()
+	writeKMConfigYAML(t, repoRoot)
+
+	cfg := &config.Config{ResourcePrefix: "km", ArtifactsBucket: "km-artifacts-123"}
+	if err := cmd.RunAccountRegister(cfg, baseRegisterOpts("mgmt-gpu"), repoRoot, &discardWriter{}); err != nil {
+		t.Fatalf("RunAccountRegister: %v", err)
+	}
+	if got := cfg.LaunchAccounts["mgmt-gpu"].GPULauncherModuleVersion; got != "v1.2.0" {
+		t.Errorf("in-memory link version = %q, want v1.2.0", got)
+	}
+
+	orig, _ := os.Getwd()
+	t.Cleanup(func() { os.Chdir(orig) }) //nolint:errcheck
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := config.Load()
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if got := loaded.LaunchAccounts["mgmt-gpu"].GPULauncherModuleVersion; got != "v1.2.0" {
+		t.Errorf("reloaded link version = %q, want v1.2.0 (km-config.yaml round trip)", got)
 	}
 }

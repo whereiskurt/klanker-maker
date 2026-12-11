@@ -136,7 +136,7 @@ func captureStdout(t *testing.T, fn func()) string {
 var allModuleNames = []string{
 	"network", "efs", "dynamodb-budget", "dynamodb-identities", "dynamodb-sandboxes",
 	"dynamodb-capacity",
-	"dynamodb-schedules", "ssm-session-doc", "s3-replication", "create-handler",
+	"dynamodb-schedules", "ssm-session-doc", "s3-replication", "model-library", "create-handler",
 	"ttl-handler", "email-handler", "dynamodb-slack-nonces", "dynamodb-slack-threads",
 	"dynamodb-slack-stream-messages", "lambda-slack-bridge", "lambda-github-bridge", "ses",
 }
@@ -437,13 +437,13 @@ func TestRunInitPlan_VerboseStreamsPlan(t *testing.T) {
 // ahead of the bridges 2026-10-18: the slack/h1/webhook bridge units depend on it),
 // lambda-slack-bridge, lambda-github-bridge, lambda-h1-bridge, lambda-webhook-bridge,
 // dynamodb-checks, lambda-quota-alerter, check-runner-role, ses
-// 27 + lambda-webhook-bridge (Phase 127); + wiz-outpost-connector immediately before ses (30 total)
+// 27 + lambda-webhook-bridge (Phase 127); + wiz-outpost-connector immediately before ses (30 total); + model-library before create-handler = 31
 func TestRunInitPlan_ModuleOrder(t *testing.T) {
 	repoRoot := t.TempDir()
 	mods := cmd.RegionalModules(repoRoot)
 
-	if len(mods) != 30 {
-		t.Errorf("len(mods) = %d, want 30", len(mods))
+	if len(mods) != 31 {
+		t.Errorf("len(mods) = %d, want 31", len(mods))
 	}
 	if len(mods) == 0 {
 		t.Fatal("RegionalModules returned empty list")

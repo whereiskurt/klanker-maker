@@ -119,3 +119,9 @@ variable "launch_accounts_json" {
   type        = string
   default     = ""
 }
+
+variable "model_library_bucket" {
+  description = "Name of the S3 model library bucket; exported to the Lambda as KM_MODEL_LIBRARY_BUCKET so remote creates render the sandbox grant. Empty = dormant."
+  type        = string
+  default     = ""
+}

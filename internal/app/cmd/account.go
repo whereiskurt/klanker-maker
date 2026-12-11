@@ -202,6 +202,9 @@ type AccountLinkFragment struct {
 	StateBucket       string   `yaml:"state_bucket"`
 	LockTable         string   `yaml:"lock_table"`
 	StateKey          string   `yaml:"state_key"`
+	// GPULauncherModuleVersion is the gpu-launcher-account module version this
+	// add applied (gpuLauncherModuleVersion). Register carries it onto the link.
+	GPULauncherModuleVersion string `yaml:"gpu_launcher_module_version,omitempty"`
 }
 
 // ======================== Naming helpers ========================================
@@ -483,6 +486,7 @@ inputs = {
   enable_bedrock                  = {ENABLE_BEDROCK}
   name_suffix                     = "{NAME_SUFFIX}"
   artifacts_bucket_arn             = "arn:aws:s3:::${get_env("KM_ARTIFACTS_BUCKET", "")}"
+  model_library_bucket_arn         = "{MODEL_LIBRARY_BUCKET_ARN}"
 }
 `
 
@@ -491,7 +495,8 @@ inputs = {
 // account rm` regenerates for a destroy alike. v1.1.0 adds name_suffix; with an
 // empty suffix its names are identical to v1.0.0, which is what lets links
 // enrolled under v1.0.0 move onto it without a rename (see linkNameSuffix).
-const gpuLauncherModuleVersion = "v1.1.0"
+// v1.2.0 adds model_library_bucket_arn (read-only access to the model library).
+const gpuLauncherModuleVersion = "v1.2.0"
 
 // gpuLauncherModuleSource is the absolute path of the pinned module.
 func gpuLauncherModuleSource(repoRoot string) (string, error) {
@@ -558,6 +563,7 @@ type AccountLinkHCLParams struct {
 	ProvisionEFS                bool
 	EnableBedrock               bool
 	NameSuffix                  string // see linkNameSuffix
+	ModelLibraryBucketARN       string // arn:aws:s3:::<bucket>, or "" when no library is configured
 }
 
 // GenerateAccountLinkHCL substitutes the {PLACEHOLDER} markers in
@@ -583,6 +589,7 @@ func GenerateAccountLinkHCL(p AccountLinkHCLParams) string {
 		"{PROVISION_EFS}", strconv.FormatBool(p.ProvisionEFS),
 		"{ENABLE_BEDROCK}", strconv.FormatBool(p.EnableBedrock),
 		"{NAME_SUFFIX}", p.NameSuffix,
+		"{MODEL_LIBRARY_BUCKET_ARN}", p.ModelLibraryBucketARN,
 	)
 	return r.Replace(accountLinkTerragruntHCLTemplate)
 }
@@ -1006,7 +1013,8 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 			InstanceTypes: opts.InstanceTypes, ProvisionNetwork: opts.ProvisionNetwork,
 			SubnetID: opts.SubnetID, SecurityGroupID: opts.SecurityGroupID, AZCount: opts.AZCount,
 			ProvisionEFS: opts.ProvisionEFS, EnableBedrock: opts.EnableBedrock,
-			NameSuffix: nameSuffix,
+			NameSuffix:            nameSuffix,
+			ModelLibraryBucketARN: modelLibraryBucketARN(cfg),
 		})
 		if err := os.MkdirAll(unitDir, 0o700); err != nil {
 			return fmt.Errorf("creating unit directory: %w", err)
@@ -1050,7 +1058,8 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 		InstanceTypes: opts.InstanceTypes, ProvisionNetwork: opts.ProvisionNetwork,
 		SubnetID: opts.SubnetID, SecurityGroupID: opts.SecurityGroupID, AZCount: opts.AZCount,
 		ProvisionEFS: opts.ProvisionEFS, EnableBedrock: opts.EnableBedrock,
-		NameSuffix: nameSuffix,
+		NameSuffix:            nameSuffix,
+		ModelLibraryBucketARN: modelLibraryBucketARN(cfg),
 	})
 
 	// 8. Write the unit directory + HCL, then plan and apply.
@@ -1094,6 +1103,8 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 		StateBucket:       bucket,
 		LockTable:         table,
 		StateKey:          key,
+
+		GPULauncherModuleVersion: gpuLauncherModuleVersion,
 	}
 	fragPath, err := writeAccountLinkFragment(frag)
 	if err != nil {
@@ -1124,4 +1135,14 @@ func toStringSlice(v interface{}) []string {
 		out = append(out, fmt.Sprintf("%v", e))
 	}
 	return out
+}
+
+// modelLibraryBucketARN is the ARN a link unit passes to the module, or "" when
+// the install has no model library configured.
+func modelLibraryBucketARN(cfg *config.Config) string {
+	b := cfg.GetModelLibraryBucket()
+	if b == "" {
+		return ""
+	}
+	return "arn:aws:s3:::" + b
 }

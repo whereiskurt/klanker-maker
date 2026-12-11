@@ -118,7 +118,7 @@ func TestSandboxProviderRender(t *testing.T) {
 	noAccountSvcHCL := fmt.Sprintf(`locals {
   sandbox_id       = %q
   region_label     = %q
-  region_full      = "us-east-1"
+  region_full      = "us-west-2"
   substrate_module = "ec2spot"
   module_inputs    = {}
 }
@@ -141,7 +141,7 @@ func TestSandboxProviderRender(t *testing.T) {
 	withAccountSvcHCL := fmt.Sprintf(`locals {
   sandbox_id           = %q
   region_label         = %q
-  region_full          = "us-east-1"
+  region_full          = "us-east-2"
   substrate_module     = "ec2spot"
   launch_account       = %q
   launcher_role_arn    = %q
@@ -177,6 +177,19 @@ func TestSandboxProviderRender(t *testing.T) {
 
 	// Active render: assume_role present with the synthetic values, and the
 	// provider version pins are still intact (deep merge didn't drop them).
+	// A linked launch's provider runs in the LINK's region (service.hcl
+	// region_full), not the install's site region. Before this was pinned, a
+	// us-east-2 link applied against us-east-1 (InvalidAMIID / "zone does not
+	// exist", found live 2026-12-11). The no-account fixture above carries a
+	// decoy region_full (us-west-2) and must still match root byte-for-byte,
+	// which proves the site region wins when there is no link.
+	if !strings.Contains(withAccountContents, `region = "us-east-2"`) {
+		t.Errorf("with-launch-account provider must use the link's region us-east-2:\n%s", withAccountContents)
+	}
+	if strings.Contains(noAccountContents, "us-west-2") {
+		t.Errorf("no-launch-account provider leaked service.hcl region_full:\n%s", noAccountContents)
+	}
+
 	for _, want := range []string{
 		"assume_role",
 		synthRoleARN,

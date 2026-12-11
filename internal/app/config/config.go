@@ -575,6 +575,12 @@ type LaunchAccountConfig struct {
 	StateBucket       string   `mapstructure:"state_bucket"       yaml:"state_bucket"`
 	LockTable         string   `mapstructure:"lock_table"         yaml:"lock_table"`
 	StateKey          string   `mapstructure:"state_key"          yaml:"state_key"`
+	// GPULauncherModuleVersion is the gpu-launcher-account module version `km
+	// account add` applied for this link (e.g. "v1.2.0"). Empty = recorded by an
+	// older km, i.e. older than v1.2.0. A box launched through a link below
+	// v1.2.0 has no model-library read grant, so `km create` does not tell it
+	// about the library (see modelLibraryExportFor in internal/app/cmd).
+	GPULauncherModuleVersion string `mapstructure:"gpu_launcher_module_version" yaml:"gpu_launcher_module_version,omitempty"`
 }
 
 // GithubRepoEntry maps a GitHub repository (by match pattern) to a km alias,
@@ -1339,6 +1345,12 @@ type Config struct {
 	// Absent => Outpost nil => dormant.
 	Wiz WizConfig `mapstructure:"wiz" yaml:"wiz,omitempty"`
 
+	// ModelLibrary holds optional model-library settings (km-config.yaml key
+	// model_library). Absent => zero value => the primary-region bucket only.
+	// CRITICAL: "model_library" must be in the v2→v merge-list in Load() or
+	// this block is silently ignored (project_config_key_merge_list footgun).
+	ModelLibrary ModelLibraryConfig `mapstructure:"model_library" yaml:"model_library,omitempty"`
+
 	// YAMLDefaults holds the raw km-config.yaml values for env-bound keys,
 	// snapshotted during Load() BEFORE viper's AutomaticEnv binds env vars into
 	// the cfg fields. Used by ExportTerragruntEnvVars to detect drift between
@@ -1604,6 +1616,11 @@ func Load() (*Config, error) {
 			// footgun). NEW top-level key; decoded atomically by
 			// v.UnmarshalKey("wiz", &cfg.Wiz) below — no sibling "wiz.*" entries.
 			"wiz",
+			// Model library block (replica_regions). CRITICAL: without this
+			// entry the model_library: block is silently dropped and every
+			// launch region resolves to the primary bucket. Decoded atomically
+			// by v.UnmarshalKey("model_library", ...) below.
+			"model_library",
 			// Profile overlay directories searched when resolving `extends:`
 			// (profile.Resolve, via km create / km validate / km capacity) and by
 			// FindProfilesReferencingAMI. CRITICAL: without this entry an operator
@@ -1893,6 +1910,9 @@ func Load() (*Config, error) {
 	if err := v.UnmarshalKey("wiz", &cfg.Wiz); err != nil {
 		return nil, fmt.Errorf("decode wiz config: %w", err)
 	}
+	if err := v.UnmarshalKey("model_library", &cfg.ModelLibrary); err != nil {
+		return nil, fmt.Errorf("decode model_library config: %w", err)
+	}
 	if cfg.Wiz.Outpost != nil {
 		if err := cfg.Wiz.Outpost.Validate(); err != nil {
 			return nil, fmt.Errorf("invalid km-config.yaml: %w", err)
@@ -2003,6 +2023,67 @@ func (c *Config) GetResourcePrefix() string {
 	return c.ResourcePrefix
 }
 
+// GetModelLibraryBucket returns the install's model-library bucket name
+// ("{prefix}-models-{account}-{regionLabel}", matching
+// awspkg.ModelLibraryBucketName), or "" when the application account is unset.
+func (c *Config) GetModelLibraryBucket() string {
+	if c == nil || c.ApplicationAccountID == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, c.GetRegionLabel())
+}
+
+// ModelLibraryConfig is the km-config.yaml model_library: block.
+type ModelLibraryConfig struct {
+	// ReplicaRegions lists regions that hold a replica of the model library
+	// bucket ({prefix}-models-{account}-{label(region)}). km only SELECTS a
+	// replica for a launch in that region; it does not create or replicate it.
+	ReplicaRegions []string `mapstructure:"replica_regions" yaml:"replica_regions,omitempty"`
+}
+
+// awsRegionPattern matches an AWS region name (us-east-2, us-gov-west-1,
+// ap-southeast-1). A replica_regions entry that does not match it is a typo
+// (use2, US-EAST-2) and can never select a replica.
+var awsRegionPattern = regexp.MustCompile(`^[a-z]{2}(-gov|-iso[a-z]?)?-[a-z]+-[0-9]+$`)
+
+// ModelLibraryReplicaRegionWarnings returns one message per
+// model_library.replica_regions entry that does not look like an AWS region
+// name, so a typo is reported instead of silently never matching.
+func (c *Config) ModelLibraryReplicaRegionWarnings() []string {
+	if c == nil {
+		return nil
+	}
+	var out []string
+	for _, r := range c.ModelLibrary.ReplicaRegions {
+		if !awsRegionPattern.MatchString(r) {
+			out = append(out, fmt.Sprintf("km-config.yaml model_library.replica_regions entry %q is not an AWS region name (expected e.g. us-east-2); it is ignored", r))
+		}
+	}
+	return out
+}
+
+// GetModelLibraryBucketForRegion returns the model-library bucket a box
+// launching in region should read: the replica bucket when region is listed in
+// model_library.replica_regions (and is not the primary region), else the
+// primary bucket (GetModelLibraryBucket). "" when the application account is
+// unset. With no replica_regions it always equals GetModelLibraryBucket().
+func (c *Config) GetModelLibraryBucketForRegion(region string) string {
+	primary := c.GetModelLibraryBucket()
+	if primary == "" {
+		return ""
+	}
+	region = strings.TrimSpace(region)
+	if region == "" || regionLabelOf(region) == c.GetRegionLabel() {
+		return primary
+	}
+	for _, r := range c.ModelLibrary.ReplicaRegions {
+		if r == region && awsRegionPattern.MatchString(r) {
+			return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, regionLabelOf(region))
+		}
+	}
+	return primary
+}
+
 // GetNATGatewayEnabled returns whether the install-level per-AZ NAT gateway
 // toggle (network.nat_gateway) is on. Nil-safe: a nil receiver or a nil
 // Network.NATGateway pointer (key absent from km-config.yaml) both resolve to
@@ -2061,6 +2142,12 @@ func (c *Config) GetRegionLabel() string {
 	if region == "" {
 		return "use1"
 	}
+	return regionLabelOf(region)
+}
+
+// regionLabelOf converts a region name to its short label (us-east-2 → use2),
+// matching compiler.RegionLabel.
+func regionLabelOf(region string) string {
 	parts := strings.Split(region, "-")
 	if len(parts) < 3 {
 		return region

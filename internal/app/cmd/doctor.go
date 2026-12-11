@@ -309,6 +309,8 @@ type DoctorConfigProvider interface {
 	// capacity-borrowing links, keyed by link name. Non-nil, empty map when
 	// launch_accounts: is absent from km-config.yaml (dormant).
 	GetLaunchAccounts() map[string]appcfg.LaunchAccountConfig
+	// GetModelLibraryBucket returns the model-library bucket; "" = not configured.
+	GetModelLibraryBucket() string
 	// GetWebhooks returns the Phase 127 webhooks: generic ingress bridge
 	// config. Zero-value (nil Sources) when webhooks: is absent from
 	// km-config.yaml (dormant).
@@ -406,6 +408,7 @@ func (a *appConfigAdapter) GetNATGatewayEnabled() bool {
 func (a *appConfigAdapter) GetLaunchAccounts() map[string]appcfg.LaunchAccountConfig {
 	return a.cfg.GetLaunchAccounts()
 }
+func (a *appConfigAdapter) GetModelLibraryBucket() string { return a.cfg.GetModelLibraryBucket() }
 func (a *appConfigAdapter) GetWebhooks() appcfg.WebhooksConfig {
 	return a.cfg.Webhooks
 }
@@ -743,6 +746,8 @@ type DoctorDeps struct {
 	// parsed exactly the way km account register/rm parse it
 	// (getArtifactsPolicyDocument). Nil causes the check to skip.
 	LaunchAccountArtifactsPolicyClient ArtifactsPolicyS3API
+	// ModelLibraryS3Client backs the model-library checks (read-only). Nil skips.
+	ModelLibraryS3Client ModelLibraryS3API
 }
 
 // =============================================================================
@@ -5110,6 +5115,20 @@ func buildChecks(cfg DoctorConfigProvider, deps *DoctorDeps) []func(context.Cont
 		return r
 	})
 
+	// Model library checks: each SKIPs with zero AWS calls when no library
+	// bucket is configured.
+	modelLibBucket := cfg.GetModelLibraryBucket()
+	modelLibS3 := deps.ModelLibraryS3Client
+	checks = append(checks, func(ctx context.Context) CheckResult {
+		return checkModelLibraryBucket(ctx, modelLibS3, modelLibBucket)
+	})
+	checks = append(checks, func(ctx context.Context) CheckResult {
+		return checkModelLibraryIncoming(ctx, modelLibS3, modelLibBucket, time.Now())
+	})
+	checks = append(checks, func(ctx context.Context) CheckResult {
+		return checkModelLibraryLinkGrants(ctx, launchAccounts, modelLibS3, modelLibBucket, launchAccountPrefix)
+	})
+
 	return checks
 }
 
@@ -5533,6 +5552,7 @@ func initRealDepsWithExisting(ctx context.Context, cfg DoctorConfigProvider, dep
 		return ec2.NewFromConfig(cfg)
 	}
 	deps.LaunchAccountArtifactsPolicyClient = NewArtifactsPolicyS3Client(awsCfg)
+	deps.ModelLibraryS3Client = s3.NewFromConfig(awsCfg)
 
 	return deps
 }

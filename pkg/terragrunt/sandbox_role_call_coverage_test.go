@@ -14,6 +14,7 @@ import (
 // new CLI call in userdata.go forces someone to decide its grant.
 var cliActionMap = map[string][]string{
 	"s3 cp":                         {"s3:GetObject", "s3:PutObject"}, // direction is not knowable from text; both must be granted somewhere
+	"s3api put-object":              {"s3:PutObject"},                 // models_mirror.go single-part staging upload to <library>/incoming/*
 	"s3 ls":                         {"s3:ListBucket"},
 	"s3 rm":                         {"s3:DeleteObject"},
 	"s3 sync":                       {"s3:GetObject", "s3:ListBucket"},
@@ -125,6 +126,7 @@ var operatorHintCalls = map[string]string{
 	"doctor.go ses set-active-receipt-rule-set":     "doctor remediation",
 	"doctor.go ses describe-receipt-rule-set":       "doctor remediation",
 	"doctor.go ses delete-receipt-rule":             "doctor remediation",
+	"uninit.go s3 rb":                               "printed hint for deleting the kept model library bucket",
 	"doctor.go ec2 delete-volume":                   "doctor remediation (target-account creds)",
 }
 

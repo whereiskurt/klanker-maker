@@ -561,6 +561,21 @@ type regionalModule struct {
 	dir             string
 	envReqs         []string // environment variables required to apply this module
 	upstreamOutputs []string // upstream module names whose outputs.json must exist before planning
+	// primaryRegionOnly marks a module that exists once per install (in
+	// cfg.PrimaryRegion) rather than once per region; init skips it when run
+	// for any other region.
+	primaryRegionOnly bool
+	// keepOnUninit marks a module holding data that must outlive the install's
+	// infrastructure; uninit never destroys it.
+	keepOnUninit bool
+}
+
+// skipForRegion reports whether a primaryRegionOnly module must be skipped for
+// region. The primary region is KM_REGION (exported from cfg.PrimaryRegion);
+// when it is unset nothing is skipped.
+func (m regionalModule) skipForRegion(region string) bool {
+	primary := os.Getenv("KM_REGION")
+	return m.primaryRegionOnly && primary != "" && region != primary
 }
 
 // RegionalModule is the exported view of a regional infrastructure module.
@@ -569,6 +584,9 @@ type RegionalModule struct {
 	Name    string
 	Dir     string
 	EnvReqs []string // environment variables required to apply this module; nil = no requirements
+
+	PrimaryRegionOnly bool // applied only in the install's primary region
+	KeepOnUninit      bool // never destroyed by km uninit
 }
 
 // RegionalModules returns the ordered list of regional infrastructure modules
@@ -577,7 +595,7 @@ func RegionalModules(regionDir string) []RegionalModule {
 	internal := regionalModules(regionDir)
 	out := make([]RegionalModule, len(internal))
 	for i, m := range internal {
-		out[i] = RegionalModule{Name: m.name, Dir: m.dir, EnvReqs: m.envReqs}
+		out[i] = RegionalModule{Name: m.name, Dir: m.dir, EnvReqs: m.envReqs, PrimaryRegionOnly: m.primaryRegionOnly, KeepOnUninit: m.keepOnUninit}
 	}
 	return out
 }
@@ -677,6 +695,18 @@ func regionalModules(regionDir string) []regionalModule {
 			name:    "s3-replication",
 			dir:     filepath.Join(regionDir, "s3-replication"),
 			envReqs: []string{"KM_ARTIFACTS_BUCKET"},
+		},
+		{
+			// S3 model library (Hugging Face archive): one versioned bucket per
+			// install, primary region only, never destroyed by km uninit. Listed
+			// before create-handler per the plan; create-handler does not read its
+			// outputs. An empty KM_MODEL_LIBRARY_BUCKET (no application account)
+			// skips the module rather than creating a badly-named bucket.
+			name:              "model-library",
+			dir:               filepath.Join(regionDir, "model-library"),
+			envReqs:           []string{"KM_MODEL_LIBRARY_BUCKET"},
+			primaryRegionOnly: true,
+			keepOnUninit:      true,
 		},
 		{
 			// create-handler must apply before ttl-handler and email-handler
@@ -1686,6 +1716,7 @@ func runInitDryRun(cfg *config.Config, region string) error {
 		"KM_ACCOUNTS_DNS_PARENT":   cfg.DNSParentAccountID != "",
 		"KM_ACCOUNTS_APPLICATION":  cfg.ApplicationAccountID != "",
 		"KM_WIZ_OUTPOST_JSON":      cfg.Wiz.Outpost != nil,
+		"KM_MODEL_LIBRARY_BUCKET":  cfg.GetModelLibraryBucket() != "",
 	}
 
 	fmt.Printf(" 11. Apply regional infrastructure modules (in order):\n")
@@ -1697,6 +1728,9 @@ func runInitDryRun(cfg *config.Config, region string) error {
 				skip = fmt.Sprintf(" [skip: %s not set]", env)
 				break
 			}
+		}
+		if skip == "" && m.skipForRegion(region) {
+			skip = " [skip: primary-region-only]"
 		}
 		relDir := m.dir
 		if rel, err := filepath.Rel(repoRoot, m.dir); err == nil {
@@ -2271,6 +2305,11 @@ func ExportTerragruntEnvVars(cfg *config.Config) {
 	warnAndSetEnv("KM_REGION_LABEL", "region_label", regionLabel)
 
 	warnAndSetEnv("KM_ARTIFACTS_BUCKET", "artifacts_bucket", cfg.ArtifactsBucket)
+
+	// Model library bucket: derived, not configured, so no yaml drift key.
+	if b := cfg.GetModelLibraryBucket(); b != "" && os.Getenv("KM_MODEL_LIBRARY_BUCKET") == "" {
+		os.Setenv("KM_MODEL_LIBRARY_BUCKET", b) //nolint:errcheck
+	}
 
 	// KM_ACCOUNTS_* — yaml-authoritative for reads (Phase 84.3 Plan 02); exports
 	// still happen so terragrunt subprocesses see the correct values.
@@ -3280,6 +3319,10 @@ func RunInitWithRunner(runner InitRunner, repoRoot, region string) error {
 			fmt.Printf("  [skip] %s — directory not found (run 'km init' after creating module)\n", mod.name)
 			continue
 		}
+		if mod.skipForRegion(region) {
+			fmt.Printf("  [skip] %s — primary-region-only module (region %s is not the primary)\n", mod.name, region)
+			continue
+		}
 
 		// Check required env vars
 		skipped := false
@@ -3643,6 +3686,10 @@ func RunInitPlanWithRunner(runner InitRunner, repoRoot, region string, verbose, 
 	for _, m := range modules {
 		if _, err := os.Stat(m.dir); os.IsNotExist(err) {
 			fmt.Printf("  [skip] %s — directory not found\n", m.name)
+			continue
+		}
+		if m.skipForRegion(region) {
+			fmt.Printf("  [skip] %s — primary-region-only module (region %s is not the primary)\n", m.name, region)
 			continue
 		}
 		skipped := false

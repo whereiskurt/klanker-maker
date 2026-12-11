@@ -227,6 +227,27 @@ The home side needs nothing: the create-handler and ttl-handler
 `sts:AssumeRole` grants, the artifacts-bucket grant and the create path all
 read role ARNs from each link's record, never from a naming pattern.
 
+**Model library (v1.2.0).** `gpu-launcher-account` v1.2.0 adds a read-only
+grant on the home model-library bucket, so boxes in a link can load models
+from the library (`docs/heretic.md` § Model library). An existing link picks
+it up with `km account add <link> ... --force`, then `km account register <link>`;
+re-register after every `km init`.
+
+**A link may sit in a different region from the install.** The sandbox
+template's provider uses the link's region (`service.hcl` `region_full`, resolved
+from the link record) whenever a launch account is set, and the install's own
+region otherwise. Until 2026-12-11 it always used the install's region, so a
+`mgmt-use2` launch from a us-east-1 install applied against us-east-1 and failed
+with `InvalidAMIID.NotFound` / "The zone 'us-east-2a' does not exist". Verified
+live with `mgmt-use1` (us-east-1) and `mgmt-use2` (us-east-2) in one account,
+one box through each, both reading the home model library.
+
+**No budget enforcer on a linked launch.** `km create` skips the per-sandbox
+budget-enforcer Lambda for a linked launch and says so: it is a home-account
+Lambda that stops the instance and revokes the sandbox's home role, and a linked
+sandbox has neither. (Deploying it anyway failed with `MalformedPolicyDocument`
+on the empty role ARN.)
+
 ### `km account list` / `km account rm`
 
 ```bash

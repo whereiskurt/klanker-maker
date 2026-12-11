@@ -151,6 +151,11 @@ const ec2ServiceHCLTemplate = `locals {
       max_session_duration = {{ .IAMPolicy.MaxSessionDuration }}
       allowed_regions      = [{{ joinStrings .IAMPolicy.AllowedRegions }}]
     }
+{{- if .ModelLibraryBucket }}
+    # v1.11.0 — model library: read + incoming/* write (no delete). Emitted only
+    # when KM_MODEL_LIBRARY_BUCKET is set, so a dormant service.hcl is unchanged.
+    model_library_bucket = "{{ .ModelLibraryBucket }}"
+{{- end }}
 {{- if .SecretPaths }}
 
     # spec.iam.allowedSecretPaths, prefix token already expanded. Grants the
@@ -594,6 +599,9 @@ type ec2HCLParams struct {
 	// (Config.GetSlackStreamMessagesTableName()).
 	ArtifactsBucket              string
 	SlackStreamMessagesTableName string
+	// ModelLibraryBucket (KM_MODEL_LIBRARY_BUCKET) is the S3 model library
+	// bucket; the ec2spot v1.11.0 grant renders only when non-empty.
+	ModelLibraryBucket string
 	// SecretPaths are resolved absolute SSM paths from spec.iam.allowedSecretPaths,
 	// emitted into ec2spot module_inputs ONLY when non-empty so a profile that
 	// declares none renders byte-identically to pre-v1.4.0.
@@ -1061,6 +1069,7 @@ func generateEC2ServiceHCL(p *profile.SandboxProfile, sandboxID string, useSpot 
 	if params.ArtifactsBucket == "" {
 		params.ArtifactsBucket = os.Getenv("KM_ARTIFACTS_BUCKET")
 	}
+	params.ModelLibraryBucket = os.Getenv("KM_MODEL_LIBRARY_BUCKET")
 	streamTable := os.Getenv("KM_SLACK_STREAM_TABLE")
 	if streamTable == "" {
 		ec2StreamPrefix := os.Getenv("KM_RESOURCE_PREFIX")
