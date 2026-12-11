@@ -1267,6 +1267,10 @@ type destroyTerraformInputs struct {
 	StateBucket string
 	StateKey    string
 	LockTable   string
+	// StateRegion is the backend's region: always the home region, because the
+	// state bucket and lock table live there for every launch. Region is the
+	// provider's region, which follows a capacity link.
+	StateRegion string
 	Region      string
 	RegionLabel string
 	SandboxID   string
@@ -1326,7 +1330,7 @@ module "sandbox" {
   availability_zones = []
   ec2spots           = []
 }
-`, in.StateBucket, in.StateKey, in.Region,
+`, in.StateBucket, in.StateKey, in.StateRegion,
 		in.LockTable, in.Region, assumeRoleBlock,
 		in.ModuleLabel, in.RegionLabel, in.Region, in.SandboxID)
 }
@@ -1366,6 +1370,7 @@ func buildDestroyTerraformInputs(
 ) (destroyTerraformInputs, error) {
 	in := destroyTerraformInputs{
 		StateBucket: stateBucket,
+		StateRegion: homeRegion,
 		Region:      homeRegion,
 		RegionLabel: homeRegionLabel,
 		ModuleLabel: moduleLabel,
@@ -1398,7 +1403,11 @@ func buildDestroyTerraformInputs(
 	// from resolveLaunchRegion(profile, launchTarget) — the same link-first
 	// precedence this function follows).
 	in.StateKey = fmt.Sprintf("%s/%s/sandboxes/%s/terraform.tfstate", statePrefix, in.RegionLabel, sandboxID)
-	in.LockTable = statePrefix + "-locks-" + in.RegionLabel
+	// The lock table, like the bucket, is the home region's: the sandbox
+	// template's remote_state reads site.hcl's backend (home) for every launch.
+	// Using the link's label here (and the link's region for the backend) made
+	// every cross-region linked teardown fail with an S3 301.
+	in.LockTable = statePrefix + "-locks-" + homeRegionLabel
 
 	return in, nil
 }

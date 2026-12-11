@@ -64,6 +64,7 @@ func homeDestroyInputs() destroyTerraformInputs {
 		StateBucket: "km-tfstate",
 		StateKey:    "tf-km/use1/sandboxes/km-abc12345/terraform.tfstate",
 		LockTable:   "tf-km-locks-use1",
+		StateRegion: "us-east-1",
 		Region:      "us-east-1",
 		RegionLabel: "use1",
 		SandboxID:   "km-abc12345",
@@ -292,5 +293,45 @@ func TestParseLaunchAccountsEnv_InvalidJSONIsDormant(t *testing.T) {
 	got := parseLaunchAccountsEnv()
 	if got != nil {
 		t.Fatalf("expected nil for invalid JSON, got %+v", got)
+	}
+}
+
+// The state backend never leaves the home region: a linked sandbox's state
+// lives in the home bucket under the link's region label, locked by the HOME
+// lock table (the sandbox template's remote_state reads site.hcl's backend for
+// every launch). Rendering the link's region into the backend block made S3
+// answer 301 for every cross-region linked teardown (found live 2026-12-11:
+// a us-east-2 link's box kept running after `km destroy --remote`).
+func TestBuildDestroyTerraformInputs_LinkedBackendStaysHome(t *testing.T) {
+	links := map[string]launchAccountLink{
+		"mgmt-use2": {
+			LauncherRoleARN: "arn:aws:iam::222233334444:role/km-gpu-launcher-mgmt-use2",
+			ExternalIDSSM:   "/km/launch-accounts/mgmt-use2/external-id",
+			Region:          "us-east-2",
+		},
+	}
+	reader, _ := stubExternalIDReader("x", nil)
+	in, err := buildDestroyTerraformInputs(context.Background(), "mgmt-use2", links,
+		"us-east-1", "use1", "km", "tf-km-state-use1", "tf-km", "sb-fe5f672b", reader)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if in.StateRegion != "us-east-1" {
+		t.Fatalf("backend region must be the home region, got %q", in.StateRegion)
+	}
+	if in.LockTable != "tf-km-locks-use1" {
+		t.Fatalf("lock table must be the home one, got %q", in.LockTable)
+	}
+	if in.StateKey != "tf-km/use2/sandboxes/sb-fe5f672b/terraform.tfstate" {
+		t.Fatalf("state key keeps the link's label, got %q", in.StateKey)
+	}
+
+	got := renderDestroyMainTF(in)
+	backend := got[strings.Index(got, `backend "s3"`):strings.Index(got, `provider "aws"`)]
+	if !strings.Contains(backend, `region         = "us-east-1"`) {
+		t.Fatalf("backend block must name the home region, got:\n%s", backend)
+	}
+	if !strings.Contains(got, "provider \"aws\" {\n  region = \"us-east-2\"") {
+		t.Fatalf("provider must name the link region, got:\n%s", got)
 	}
 }
