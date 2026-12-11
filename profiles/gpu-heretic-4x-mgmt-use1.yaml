@@ -1,0 +1,49 @@
+apiVersion: klankermaker.ai/v1alpha2
+kind: SandboxProfile
+metadata:
+  name: gpu-heretic-4x-mgmt-use1
+  labels:
+    tier: gpu-serving
+    tool: heretic
+    instance: g6e.4xlarge
+  # The Heretic workbench (profiles/base/gpu/heretic.yaml, docs/heretic.md)
+  # launched into us-east-1 of the capacity-link account through `mgmt-use1`,
+  # beside `mgmt-use2` in the same account (gpu-launcher-account >= v1.1.0
+  # names every resource per link, so one account holds a link per region).
+  # Use it when the home account's us-east-1 L40S quota or capacity is the
+  # limit but the link account's is not.
+  #
+  # Needs the link enrolled and registered on this install:
+  #   km account add mgmt-use1 --aws-profile <target-admin> --region us-east-1 ...
+  #   km account register mgmt-use1 --aws-profile <home>
+  #   km init --dry-run=false     # so the create-handler and ttl-handler trust it
+  # (docs/cross-account-capacity-borrowing.md). `km validate` rejects this file
+  # on an install without that link, which is why it is not in
+  # scripts/validate-all-profiles.sh.
+  #
+  # NO SECRETS BUNDLE, for the same reason as gpu-heretic-4x-use2: a linked box
+  # cannot decrypt home-account SOPS bundles, and the broker's boot check would
+  # abort the boot.
+  #
+  # The AMI is the us-east-1 DLAMI that base/gpu/serve pins (public, so it
+  # launches in the link account too). No azPreference: a link's AZs are set at
+  # enrollment and AZ names map differently per account, so the capacity
+  # sweep ranks the link's own AZs instead.
+
+extends:
+  - base/os/debian
+  - base/network/safenetwork
+  - base/userinit
+  - base/platform
+  - base/gpu/serve
+  - base/gpu/heretic
+
+spec:
+  # Bool zero-value trap (Phase 117 Pitfall 2): mixed-bool runtime block in the LEAF.
+  runtime:
+    launchAccount: mgmt-use1
+    ami: ami-0a9d213b92dabc044
+    instanceType: g6e.4xlarge
+    region: us-east-1
+    spot: false
+    hibernation: false
