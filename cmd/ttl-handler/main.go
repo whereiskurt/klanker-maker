@@ -1465,20 +1465,20 @@ func terraformDestroy(ctx context.Context, h *TTLHandler, sandboxID string) erro
 	// from its DynamoDB row. h.Region/h.RegionLabel/h.StatePrefix are Lambda-
 	// instance-wide (cold-start env vars) — a linked sandbox's region must come
 	// from the LINK record instead (126-RESEARCH.md Pattern 5, final paragraph),
-	// not from these instance fields. A metadata-read failure (or no DynamoClient
-	// injected, as in most existing tests) falls through to the unmodified home
-	// path — a metadata outage must not block a home-account destroy, mirroring
-	// destroy.go's identical fail-open choice for the operator-side path.
-	launchAccountName := ""
+	// not from these instance fields. resolveTeardownLaunchAccount refuses the
+	// cases that used to fall through to a home destroy and report success while
+	// a linked or still-creating instance kept running (see teardown_guard.go).
+	var readMeta teardownMetaReader
 	if h.DynamoClient != nil {
-		if meta, metaErr := awspkg.ReadSandboxMetadataDynamo(ctx, h.DynamoClient, h.SandboxTableName, sandboxID); metaErr == nil {
-			if meta != nil {
-				launchAccountName = meta.LaunchAccount
-			}
-		} else {
-			log.Warn().Err(metaErr).Str("sandbox_id", sandboxID).
-				Msg("failed to read sandbox metadata for launch-account resolution — proceeding as home-account destroy")
+		readMeta = func(rctx context.Context) (*awspkg.SandboxMetadata, error) {
+			return awspkg.ReadSandboxMetadataDynamo(rctx, h.DynamoClient, h.SandboxTableName, sandboxID)
 		}
+	}
+	launchAccountName, guardErr := resolveTeardownLaunchAccount(ctx, readMeta,
+		s3StateReader(h.S3Client, h.StateBucket), h.LaunchAccounts,
+		statePrefix, regionLabel, sandboxID, time.Now())
+	if guardErr != nil {
+		return guardErr
 	}
 
 	tfInputs, tfErr := buildDestroyTerraformInputs(ctx, launchAccountName, h.LaunchAccounts,

@@ -374,6 +374,25 @@ Both paths fail closed on an unknown link name or a failed external-id read (a h
 logged error) rather than silently rendering a home-account provider that would report
 success while the linked instance kept running and billing.
 
+### Teardown refuses rather than reporting a false success
+
+The expiry Lambda destroys with `-lock=false` and learns the account from the sandbox's row, so
+three situations used to end in "sandbox resources destroyed" while the instance kept running (all
+three found live on 2026-12-11 through a capacity link). Each is now refused:
+
+- **A create is still applying.** The `--remote` starting row carries `status: starting`; until the
+  create finishes (or 20 minutes pass, for a create that died) both `km destroy` and the Lambda
+  refuse. `km list` shows a box as running as soon as its instance exists, before the apply is done,
+  so wait for the create-handler's `created successfully` line.
+- **The row cannot be read.** The Lambda no longer falls back to a home-account destroy; it fails,
+  and EventBridge retries.
+- **The row is gone, but a link's region holds live state for the sandbox**
+  (`{prefix}/{link-label}/sandboxes/<id>/terraform.tfstate` with resources). The error names the
+  key and the link. A link in the home region shares the home label, so this case cannot catch it.
+
+Recovery in every case: `km destroy <id> --remote=false --yes` from the laptop, or restore the row
+with `launch_account` set (and a `created_at`) and destroy again.
+
 ## `km doctor` — four new checks
 
 All four are read-only, and all four **skip silently with zero AWS calls** when no
