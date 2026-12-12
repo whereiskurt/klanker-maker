@@ -127,6 +127,9 @@ func NewDestroyCmdWithPublisher(cfg *config.Config, pub RemoteCommandPublisher) 
 				if remoteAWSErr == nil {
 					dynClient := dynamodbpkg.NewFromConfig(remoteAWSCfg)
 					if meta, metaErr := awspkg.ReadSandboxMetadataDynamo(ctx, dynClient, cfg.GetSandboxTableName(), sandboxID); metaErr == nil {
+						if inFlightErr := refuseDestroyDuringCreate(sandboxID, meta, time.Now()); inFlightErr != nil {
+							return inFlightErr
+						}
 						if meta.Substrate == "docker" {
 							remote = false
 							fmt.Printf("  [info] Docker substrate — destroying locally\n")
@@ -229,6 +232,9 @@ func runDestroy(cfg *config.Config, sandboxID, awsProfile string, force bool, ve
 			}
 		}
 		if metaErr == nil && meta != nil {
+			if inFlightErr := refuseDestroyDuringCreate(sandboxID, meta, time.Now()); inFlightErr != nil {
+				return inFlightErr
+			}
 			earlyMeta = meta
 			if meta.Substrate == "docker" {
 				return runDestroyDocker(ctx, cfg, awsCfg, sandboxID, verbose)
