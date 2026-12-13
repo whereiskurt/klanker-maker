@@ -365,3 +365,60 @@ func TestModelsRm_RegionalBeforePrimary(t *testing.T) {
 		}
 	}
 }
+
+// An added revision that does not become current is still copied to every
+// region, and each region keeps serving what the primary serves.
+func TestModelsAdd_ReplicatesAddedCommitNotCurrent(t *testing.T) {
+	h, w := newRegionalHarness(t, []string{"us-east-2"}, "us-east-2")
+	r := testRepo()
+	old := "ffffffffffffffffffffffffffffffffffffffff"
+	seedRevision(h.s3, "org--model", old, true)
+	reg := w.buckets[testUse2Bucket]
+	seedRevision(reg, "org--model", old, true)
+
+	out, err := h.run(t, "", "add", "org/model", "--yes")
+	if err != nil {
+		t.Fatalf("add: %v\n%s", err, out)
+	}
+	if !hasKey(reg, modelKey(r, "model-00001-of-00002.safetensors")) || !hasKey(reg, modelKey(r, kmaws.ModelLibraryManifestFile)) {
+		t.Errorf("the added commit did not reach the region:\n%s", out)
+	}
+	cur := kmaws.ModelLibraryModelsPrefix + "org--model/current"
+	if got := string(h.s3.objs[cur].data); got != old {
+		t.Fatalf("primary current moved to %s", got)
+	}
+	if got := string(reg.objs[cur].data); got != old {
+		t.Errorf("region current = %s, want unchanged %s", got, old)
+	}
+}
+
+func TestModelsUse_MovesRegionalCurrent(t *testing.T) {
+	h, w := newRegionalHarness(t, []string{"us-east-2"}, "us-east-2")
+	seedRevision(h.s3, "org--model", "aaaa", true)
+	seedRevision(h.s3, "org--model", "bbbb", false)
+	reg := w.buckets[testUse2Bucket]
+	seedRevision(reg, "org--model", "aaaa", true)
+
+	out, err := h.run(t, "", "use", "org--model", "bbbb")
+	if err != nil {
+		t.Fatalf("use: %v\n%s", err, out)
+	}
+	p := kmaws.ModelLibraryModelsPrefix + "org--model/"
+	if !hasKey(reg, p+"bbbb/a.safetensors") || !hasKey(reg, p+"bbbb/"+kmaws.ModelLibraryManifestFile) {
+		t.Errorf("the region did not get bbbb:\n%s", out)
+	}
+	if got := string(reg.objs[p+"current"].data); got != "bbbb" {
+		t.Errorf("region current = %s, want bbbb", got)
+	}
+
+	// A failing region warns; the primary's result is the exit status.
+	w.failCopy[testUse2Bucket] = true
+	seedRevision(h.s3, "org--model", "cccc", false)
+	out, err = h.run(t, "", "use", "org--model", "cccc")
+	if err != nil || !strings.Contains(out, "[warn] us-east-2:") || !strings.Contains(out, "run km models sync --region us-east-2") {
+		t.Errorf("want a warning and exit 0, got %v\n%s", err, out)
+	}
+	if got := string(h.s3.objs[p+"current"].data); got != "cccc" {
+		t.Errorf("primary current = %s", got)
+	}
+}

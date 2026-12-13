@@ -304,7 +304,7 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 		if err == nil {
 			// Already stored: a re-run of add still completes the regional
 			// copies an earlier add could not finish.
-			syncAddedModel(ctx, out, cfg, store, slug)
+			syncCommitToRegions(ctx, out, cfg, store, slug, snap.Commit)
 		}
 		return err
 	}
@@ -437,7 +437,7 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 	}
 	fmt.Fprintf(out, "Serve it on a box: km-serve %s\n", slug)
 	// 8. Copy to the library regions. The exit status is the primary's.
-	syncAddedModel(ctx, out, cfg, store, slug)
+	syncCommitToRegions(ctx, out, cfg, store, slug, snap.Commit)
 	return nil
 }
 
@@ -644,6 +644,8 @@ func newModelsUseCmd(cfg *config.Config) *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: current -> %s\n", slug, args[1])
+			// Regions serve what the primary serves; a failure is a warning.
+			syncCommitToRegions(ctx, cmd.OutOrStdout(), cfg, store, slug, args[1])
 			return nil
 		},
 	}

@@ -99,33 +99,55 @@ func syncRegion(ctx context.Context, out io.Writer, region string, primary, dst 
 		}
 	}
 	for _, w := range wants {
-		res, err := modellib.Replicate(ctx, primary, dst, w.slug, w.commit, true, func(n, total int, path string, skipped bool) {
-			verb := "copied"
-			if skipped {
-				verb = "already there"
-			}
-			fmt.Fprintf(out, "  [%s] %s %d/%d %s (%s)\n", region, w.slug, n, total, path, verb)
-		})
+		res, err := replicateToRegion(ctx, out, region, primary, dst, w.slug, w.commit, true)
 		tot.copied += res.Copied
 		tot.skipped += res.Skipped
 		tot.bytes += res.Bytes
 		if err != nil {
-			return tot, fmt.Errorf("%s@%s: %w", w.slug, short(w.commit), err)
+			return tot, err
 		}
 		tot.models++
-		fmt.Fprintf(out, "  [%s] %s@%s: copied %d, skipped %d (%s); current -> %s\n",
-			region, w.slug, short(w.commit), res.Copied, res.Skipped, gb(res.Bytes), short(w.commit))
 	}
 	return tot, nil
 }
 
-// syncAddedModel copies slug to every library region after `km models add`
-// has stored it in the primary. The primary is what add promised; a region
-// that fails is a warning naming the command that finishes the job, never the
-// add's exit status.
-func syncAddedModel(ctx context.Context, out io.Writer, cfg *config.Config, primary *modellib.Store, slug string) {
+// replicateToRegion copies one revision into dst with per-file progress and a
+// one-line result, moving dst's current to it when setCurrent.
+func replicateToRegion(ctx context.Context, out io.Writer, region string, primary, dst *modellib.Store, slug, commit string, setCurrent bool) (modellib.ReplicateResult, error) {
+	res, err := modellib.Replicate(ctx, primary, dst, slug, commit, setCurrent, func(n, total int, path string, skipped bool) {
+		verb := "copied"
+		if skipped {
+			verb = "already there"
+		}
+		fmt.Fprintf(out, "  [%s] %s %d/%d %s (%s)\n", region, slug, n, total, path, verb)
+	})
+	if err != nil {
+		return res, fmt.Errorf("%s@%s: %w", slug, short(commit), err)
+	}
+	tail := "current unchanged"
+	if setCurrent {
+		tail = "current -> " + short(commit)
+	}
+	fmt.Fprintf(out, "  [%s] %s@%s: copied %d, skipped %d (%s); %s\n",
+		region, slug, short(commit), res.Copied, res.Skipped, gb(res.Bytes), tail)
+	return res, nil
+}
+
+// syncCommitToRegions copies slug@commit to every library region after
+// `km models add` stored it or `km models use` selected it, so the regions
+// serve what the primary serves. Each region's current moves to commit only
+// when the primary's current now names it: an added revision that is not
+// current is copied but not served, exactly as in the primary. The primary is
+// what the command promised; a region that fails is a warning naming the
+// command that finishes the job, never the command's exit status.
+func syncCommitToRegions(ctx context.Context, out io.Writer, cfg *config.Config, primary *modellib.Store, slug, commit string) {
 	regions := cfg.ModelLibraryRegions()
 	if len(regions) == 0 {
+		return
+	}
+	cur, err := primary.Current(ctx, slug)
+	if err != nil {
+		fmt.Fprintf(out, "  [warn] model library regions: read current of %s: %v — run km models sync\n", slug, err)
 		return
 	}
 	stores, missing, err := regionalStores(ctx, cfg)
@@ -133,13 +155,13 @@ func syncAddedModel(ctx context.Context, out io.Writer, cfg *config.Config, prim
 		fmt.Fprintf(out, "  [warn] model library regions: %v — run km models sync\n", err)
 		return
 	}
-	fmt.Fprintf(out, "Copying %s to %d library regions...\n", slug, len(regions))
+	fmt.Fprintf(out, "Copying %s@%s to %d library regions...\n", slug, short(commit), len(regions))
 	for _, r := range regions {
 		dst := stores[r]
 		if dst == nil {
 			continue
 		}
-		if _, err := syncRegion(ctx, out, r, primary, dst, slug); err != nil {
+		if _, err := replicateToRegion(ctx, out, r, primary, dst, slug, commit, cur == commit); err != nil {
 			fmt.Fprintf(out, "  [warn] %s: %v — run km models sync --region %s\n", r, err, r)
 		}
 	}
