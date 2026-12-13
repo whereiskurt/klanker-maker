@@ -256,7 +256,7 @@ func (s *Store) Promote(ctx context.Context, slug string, m Manifest, setCurrent
 			return false, fmt.Errorf("verify before promote: %w", err)
 		}
 		if f.Size > SinglePartLimit {
-			err = s.multipartCopy(ctx, src, dst, f.Size, etag)
+			err = s.multipartCopy(ctx, s, s.Bucket, src, dst, f.Size, etag, nil)
 		} else {
 			_, err = s.S3.CopyObject(ctx, &s3.CopyObjectInput{
 				Bucket: aws.String(s.Bucket), Key: aws.String(dst),
@@ -443,10 +443,11 @@ const CopyPartConcurrency = 8
 // byte ranges, up to CopyPartConcurrency parts at a time. Every part carries
 // CopySourceIfMatch, so the whole object is bound to the verified bytes; the
 // completed parts are handed to CompleteMultipartUpload in part-number order.
-// Any failure cancels the remaining parts and aborts the upload.
-func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, etag *string) error {
-	cu, err := s.S3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
-		Bucket: aws.String(s.Bucket), Key: aws.String(dst),
+// dst may be a different Store (another bucket, possibly another region); meta,
+// when non-nil, is stored as user metadata on the new object. Any failure cancels the remaining parts and aborts the upload.
+func (s *Store) multipartCopy(ctx context.Context, dst *Store, srcBucket, srcKey, dstKey string, size int64, etag *string, meta map[string]string) error {
+	cu, err := dst.S3.CreateMultipartUpload(ctx, &s3.CreateMultipartUploadInput{
+		Bucket: aws.String(dst.Bucket), Key: aws.String(dstKey), Metadata: meta,
 	})
 	if err != nil {
 		return err
@@ -454,8 +455,8 @@ func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, 
 	abort := func() {
 		actx, acancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer acancel()
-		_, _ = s.S3.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{
-			Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
+		_, _ = dst.S3.AbortMultipartUpload(actx, &s3.AbortMultipartUploadInput{
+			Bucket: aws.String(dst.Bucket), Key: aws.String(dstKey), UploadId: cu.UploadId,
 		})
 	}
 	nparts := int((size + CopyPartSize - 1) / CopyPartSize)
@@ -494,9 +495,9 @@ func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, 
 				if end > size-1 {
 					end = size - 1
 				}
-				out, err := s.S3.UploadPartCopy(pctx, &s3.UploadPartCopyInput{
-					Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
-					PartNumber: aws.Int32(n), CopySource: aws.String(copySource(s.Bucket, src)), CopySourceIfMatch: etag,
+				out, err := dst.S3.UploadPartCopy(pctx, &s3.UploadPartCopyInput{
+					Bucket: aws.String(dst.Bucket), Key: aws.String(dstKey), UploadId: cu.UploadId,
+					PartNumber: aws.Int32(n), CopySource: aws.String(copySource(srcBucket, srcKey)), CopySourceIfMatch: etag,
 					CopySourceRange: aws.String(fmt.Sprintf("bytes=%d-%d", off, end)),
 				})
 				if err != nil {
@@ -526,8 +527,8 @@ func (s *Store) multipartCopy(ctx context.Context, src, dst string, size int64, 
 		abort()
 		return firstErr
 	}
-	if _, err := s.S3.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
-		Bucket: aws.String(s.Bucket), Key: aws.String(dst), UploadId: cu.UploadId,
+	if _, err := dst.S3.CompleteMultipartUpload(ctx, &s3.CompleteMultipartUploadInput{
+		Bucket: aws.String(dst.Bucket), Key: aws.String(dstKey), UploadId: cu.UploadId,
 		MultipartUpload: &types.CompletedMultipartUpload{Parts: parts},
 	}); err != nil {
 		abort()
