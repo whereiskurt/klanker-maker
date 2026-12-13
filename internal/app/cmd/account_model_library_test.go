@@ -9,6 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
+
 	cmd "github.com/whereiskurt/klanker-maker/internal/app/cmd"
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
 )
@@ -196,5 +201,211 @@ func TestAccountRm_RemovesLibraryGrant(t *testing.T) {
 	}
 	if strings.Contains(s3c.ExistingPolicy, "models-read") || !strings.Contains(s3c.ExistingPolicy, "keep-me") {
 		t.Errorf("library grant not removed cleanly: %s", s3c.ExistingPolicy)
+	}
+}
+
+// ======================== gpu-launcher-account v1.3.0 ========================
+
+const (
+	v130Primary  = "arn:aws:s3:::km-models-111122223333-use1"
+	v130Regional = "arn:aws:s3:::km-models-111122223333-use2"
+)
+
+// gpuLauncherMain parses one version's main.tf.
+func gpuLauncherMain(t *testing.T, version string) *hclsyntax.Body {
+	t.Helper()
+	path := filepath.Join("..", "..", "..", "infra", "modules", "gpu-launcher-account", version, "main.tf")
+	src, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, diags := hclsyntax.ParseConfig(src, path, hcl.InitialPos)
+	if diags.HasErrors() {
+		t.Fatalf("parse %s: %s", path, diags.Error())
+	}
+	return f.Body.(*hclsyntax.Body)
+}
+
+// libraryStatements evaluates a version's box_library_statements local with
+// the given library vars, resolving the other locals it references, and
+// returns the statements with Resource normalised to a list. A one-item list
+// and a bare string are the same IAM policy (and the AWS provider compares
+// policies by equivalence), so the comparison is semantic, not textual.
+func libraryStatements(t *testing.T, version, primary, regional string) []map[string]any {
+	t.Helper()
+	locals := map[string]hcl.Expression{}
+	for _, blk := range gpuLauncherMain(t, version).Blocks {
+		if blk.Type == "locals" {
+			for name, attr := range blk.Body.Attributes {
+				locals[name] = attr.Expr
+			}
+		}
+	}
+	vars := map[string]cty.Value{"model_library_bucket_arn": cty.StringVal(primary)}
+	if version != "v1.2.0" {
+		vars["model_library_regional_bucket_arn"] = cty.StringVal(regional)
+	}
+	ctx := &hcl.EvalContext{Variables: map[string]cty.Value{"var": cty.ObjectVal(vars)}}
+	localVals := map[string]cty.Value{}
+	if expr, ok := locals["library_bucket_arns"]; ok {
+		v, diags := expr.Value(ctx)
+		if diags.HasErrors() {
+			t.Fatalf("%s: evaluate library_bucket_arns: %s", version, diags.Error())
+		}
+		localVals["library_bucket_arns"] = v
+		ctx.Variables["local"] = cty.ObjectVal(localVals)
+	}
+	expr, ok := locals["box_library_statements"]
+	if !ok {
+		t.Fatalf("%s: local box_library_statements missing", version)
+	}
+	val, diags := expr.Value(ctx)
+	if diags.HasErrors() {
+		t.Fatalf("%s: evaluate box_library_statements: %s", version, diags.Error())
+	}
+	raw, err := ctyjson.Marshal(val, val.Type())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stmts []map[string]any
+	if err := json.Unmarshal(raw, &stmts); err != nil {
+		t.Fatalf("decode %s: %v", raw, err)
+	}
+	for _, st := range stmts {
+		if s, ok := st["Resource"].(string); ok {
+			st["Resource"] = []any{s}
+		}
+	}
+	return stmts
+}
+
+// resourcesFor returns the Resource list of the statement granting action.
+func resourcesFor(t *testing.T, stmts []map[string]any, action string) []string {
+	t.Helper()
+	for _, st := range stmts {
+		acts, _ := st["Action"].([]any)
+		if len(acts) == 1 && acts[0] == action {
+			var out []string
+			for _, r := range st["Resource"].([]any) {
+				out = append(out, r.(string))
+			}
+			return out
+		}
+	}
+	t.Fatalf("no statement granting exactly %s in %v", action, stmts)
+	return nil
+}
+
+// Both library ARNs reach GetObject (objects) and ListBucket (buckets), and the
+// one local still feeds the box policy AND its permissions boundary.
+func TestGPULauncherV130_LibraryStatementsCoverBothBuckets(t *testing.T) {
+	stmts := libraryStatements(t, "v1.3.0", v130Primary, v130Regional)
+	if len(stmts) != 2 {
+		t.Fatalf("want 2 library statements, got %d: %v", len(stmts), stmts)
+	}
+	if got := strings.Join(resourcesFor(t, stmts, "s3:GetObject"), ","); got != v130Primary+"/*,"+v130Regional+"/*" {
+		t.Errorf("GetObject resources = %s", got)
+	}
+	if got := strings.Join(resourcesFor(t, stmts, "s3:ListBucket"), ","); got != v130Primary+","+v130Regional {
+		t.Errorf("ListBucket resources = %s", got)
+	}
+
+	for _, blk := range gpuLauncherMain(t, "v1.3.0").Blocks {
+		if blk.Type != "resource" || len(blk.Labels) != 2 {
+			continue
+		}
+		key := blk.Labels[0] + "." + blk.Labels[1]
+		if key != "aws_iam_role_policy.box" && key != "aws_iam_policy.box_boundary" {
+			continue
+		}
+		attr, ok := blk.Body.Attributes["policy"]
+		if !ok {
+			t.Fatalf("%s has no policy", key)
+		}
+		var feeds bool
+		for _, tr := range attr.Expr.Variables() {
+			if len(tr) == 2 && tr.RootName() == "local" {
+				if a, ok := tr[1].(hcl.TraverseAttr); ok && a.Name == "box_library_statements" {
+					feeds = true
+				}
+			}
+		}
+		if !feeds {
+			t.Errorf("%s does not include local.box_library_statements", key)
+		}
+	}
+
+	vars, err := os.ReadFile(filepath.Join("..", "..", "..", "infra", "modules", "gpu-launcher-account", "v1.3.0", "variables.tf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`(?s)variable "model_library_regional_bucket_arn" \{.*?default\s*=\s*""`).Match(vars) {
+		t.Error(`variable model_library_regional_bucket_arn missing or default is not ""`)
+	}
+}
+
+// With no regional bucket, v1.3.0 renders exactly v1.2.0's library statements,
+// and with no library at all, none — so a v1.2.0 link re-applied without a
+// regional bucket changes nothing in its policy.
+func TestGPULauncherV130_EmptyRegionalIsV120Shape(t *testing.T) {
+	for _, primary := range []string{v130Primary, ""} {
+		v130 := libraryStatements(t, "v1.3.0", primary, "")
+		v120 := libraryStatements(t, "v1.2.0", primary, "")
+		a, _ := json.Marshal(v130)
+		b, _ := json.Marshal(v120)
+		if string(a) != string(b) {
+			t.Errorf("primary %q: v1.3.0 with empty regional\n  %s\nwant v1.2.0\n  %s", primary, a, b)
+		}
+	}
+}
+
+// Every resource and data address, and every resource name, of v1.2.0 is
+// unchanged in v1.3.0, so `km account add --force` updates a link in place.
+func TestGPULauncherV130_NoResourceRenamed(t *testing.T) {
+	root := filepath.Join("..", "..", "..", "infra", "modules", "gpu-launcher-account")
+	addr := regexp.MustCompile(`(?m)^(resource|data|module)\s+"([^"]+)"(?:\s+"([^"]+)")?`)
+	nameLine := regexp.MustCompile(`(?m)^\s*(name|Name|creation_token|results_bucket_name|bucket)\s*=\s*"([^"]*)"`)
+	collect := func(version string) (addrs, names []string) {
+		files, err := filepath.Glob(filepath.Join(root, version, "*.tf"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("%s: no .tf files (%v)", version, err)
+		}
+		for _, f := range files {
+			data, err := os.ReadFile(f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, m := range addr.FindAllStringSubmatch(string(data), -1) {
+				addrs = append(addrs, m[1]+"."+m[2]+"."+m[3])
+			}
+			for _, m := range nameLine.FindAllStringSubmatch(string(data), -1) {
+				names = append(names, filepath.Base(f)+":"+m[1]+"="+m[2])
+			}
+		}
+		sort.Strings(addrs)
+		sort.Strings(names)
+		return addrs, names
+	}
+	a130, n130 := collect("v1.3.0")
+	a120, n120 := collect("v1.2.0")
+	if len(a120) < 15 {
+		t.Fatalf("found only %d addresses in v1.2.0", len(a120))
+	}
+	if strings.Join(a130, "\n") != strings.Join(a120, "\n") {
+		t.Errorf("resource addresses differ:\nv1.3.0 %v\nv1.2.0 %v", a130, a120)
+	}
+	if strings.Join(n130, "\n") != strings.Join(n120, "\n") {
+		t.Errorf("resource names differ:\nv1.3.0 %v\nv1.2.0 %v", n130, n120)
+	}
+}
+
+func TestGenerateAccountLinkHCL_PassesRegionalModelLibraryARN(t *testing.T) {
+	with := cmd.GenerateAccountLinkHCL(cmd.AccountLinkHCLParams{ModelLibraryRegionalBucketARN: v130Regional})
+	if !strings.Contains(with, `model_library_regional_bucket_arn = "`+v130Regional+`"`) {
+		t.Errorf("unit does not carry the regional library ARN:\n%s", with)
+	}
+	without := cmd.GenerateAccountLinkHCL(cmd.AccountLinkHCLParams{})
+	if !strings.Contains(without, `model_library_regional_bucket_arn = ""`) {
+		t.Error("unit with no regional library must render an empty model_library_regional_bucket_arn")
 	}
 }

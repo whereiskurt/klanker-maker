@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
@@ -68,9 +69,9 @@ func TestModelLibraryBucketForLaunch_HomeReplica(t *testing.T) {
 	}
 }
 
-// A linked launch in a replica region keeps the primary bucket (the only one
-// its grants name) and says why, once.
-func TestModelLibraryBucketForLaunch_LinkedKeepsPrimary(t *testing.T) {
+// A v1.2.0 link's box role names only the primary bucket, so its launch keeps
+// the primary even in a library region, and info names v1.3.0 and the fix once.
+func TestModelLibraryBucketForLaunch_V120LinkKeepsPrimary(t *testing.T) {
 	var out bytes.Buffer
 	target := &LaunchTarget{LinkName: "gpu", Region: "us-east-2", GPULauncherModuleVersion: "v1.2.0"}
 	b, r := modelLibraryBucketForLaunch(mlConfig("us-east-2"), "us-east-2", target, &out)
@@ -79,8 +80,31 @@ func TestModelLibraryBucketForLaunch_LinkedKeepsPrimary(t *testing.T) {
 	}
 	msg := out.String()
 	if strings.Count(msg, "\n") != 1 || !strings.Contains(msg, "[info]") || !strings.Contains(msg, mlReplica) ||
-		!strings.Contains(msg, "replica grants") {
+		!strings.Contains(msg, "v1.3.0") || !strings.Contains(msg, "km account add gpu --force") {
 		t.Errorf("info line = %q", msg)
+	}
+	// Below the library minimum the primary's own gate speaks; no info here.
+	out.Reset()
+	old := &LaunchTarget{LinkName: "gpu", Region: "us-east-2", GPULauncherModuleVersion: "v1.1.0"}
+	if b, _ := modelLibraryBucketForLaunch(mlConfig("us-east-2"), "us-east-2", old, &out); b != mlPrimary || out.Len() != 0 {
+		t.Errorf("v1.1.0 link: got %q, output %q", b, out.String())
+	}
+}
+
+// A v1.3.0 link in a library region (its own region is one) is offered the
+// regional bucket, checked in that region.
+func TestModelLibraryBucketForLaunch_V130LinkUsesRegional(t *testing.T) {
+	var out bytes.Buffer
+	b, r := modelLibraryBucketForLaunch(linkedMLConfig(), "us-east-2", v130Target(), &out)
+	if b != mlReplica || r != "us-east-2" {
+		t.Fatalf("got (%q,%q), want (%q,us-east-2)", b, r, mlReplica)
+	}
+	if out.Len() != 0 {
+		t.Errorf("unexpected output %q", out.String())
+	}
+	// A v1.3.0 link in the primary region reads the primary.
+	if b, r := modelLibraryBucketForLaunch(linkedMLConfig(), "us-east-1", v130Target(), nil); b != mlPrimary || r != "" {
+		t.Errorf("primary region: got (%q,%q)", b, r)
 	}
 }
 
@@ -217,5 +241,142 @@ func TestModelLibraryBucketForLaunch_WarnsOnMalformedReplicaRegion(t *testing.T)
 	}
 	if !strings.Contains(out.String(), `"use2"`) || !strings.Contains(out.String(), "[warn]") {
 		t.Errorf("output = %q", out.String())
+	}
+}
+
+// ======================== linked launches: regional bucket gate ========================
+
+// linkedMLConfig is an install with one v1.3.0 link in us-east-2, which makes
+// us-east-2 a library region with no replica_regions entry.
+func linkedMLConfig() *config.Config {
+	cfg := mlConfig()
+	cfg.LaunchAccounts = map[string]config.LaunchAccountConfig{
+		"east2": {Region: "us-east-2", BoxRoleARN: "arn:aws:iam::222233334444:role/km-gpu-box-east2", GPULauncherModuleVersion: "v1.3.0"},
+	}
+	return cfg
+}
+
+func v130Target() *LaunchTarget {
+	return &LaunchTarget{LinkName: "east2", Region: "us-east-2", GPULauncherModuleVersion: "v1.3.0"}
+}
+
+// regionPolicies installs a bucket-policy seam keyed by the client's region
+// and returns the regions clients were built for. policies maps bucket ->
+// policy JSON (absent = no policy); getErr, when set, fails every read.
+func regionPolicies(t *testing.T, policies map[string]string, getErr error) *[]string {
+	t.Helper()
+	orig := NewArtifactsPolicyS3Client
+	t.Cleanup(func() { NewArtifactsPolicyS3Client = orig })
+	var regions []string
+	NewArtifactsPolicyS3Client = func(c awssdk.Config) ArtifactsPolicyS3API {
+		regions = append(regions, c.Region)
+		if getErr != nil {
+			return errPolicyS3{getErr}
+		}
+		return &fakeRegionPolicyS3{region: c.Region, policies: policies}
+	}
+	return &regions
+}
+
+type errPolicyS3 struct{ err error }
+
+func (e errPolicyS3) GetBucketPolicy(context.Context, *s3.GetBucketPolicyInput, ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
+	return nil, e.err
+}
+func (e errPolicyS3) PutBucketPolicy(context.Context, *s3.PutBucketPolicyInput, ...func(*s3.Options)) (*s3.PutBucketPolicyOutput, error) {
+	return nil, e.err
+}
+func (e errPolicyS3) DeleteBucketPolicy(context.Context, *s3.DeleteBucketPolicyInput, ...func(*s3.Options)) (*s3.DeleteBucketPolicyOutput, error) {
+	return nil, e.err
+}
+
+// grantPolicy is a regional bucket policy carrying sid.
+func grantPolicy(sid string) string {
+	return `{"Version":"2012-10-17","Statement":[{"Sid":"` + sid + `","Effect":"Allow",` +
+		`"Principal":{"AWS":"arn:aws:iam::222233334444:role/km-gpu-box-east2"},"Action":["s3:GetObject","s3:ListBucket"],` +
+		`"Resource":["arn:aws:s3:::` + mlReplica + `","arn:aws:s3:::` + mlReplica + `/*"]}]}`
+}
+
+// All three conditions hold: the regional bucket is exported, and every call
+// went to a client in the bucket's region.
+func TestApplyModelLibraryExportForLaunch_V130LinkWithGrantUsesRegional(t *testing.T) {
+	t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+	heads := regionHeads(t, nil, nil)
+	regions := regionPolicies(t, map[string]string{mlReplica: grantPolicy("km-account-link-east2-models-read")}, nil)
+	var warn bytes.Buffer
+	got := applyModelLibraryExportForLaunch(context.Background(), linkedMLConfig(), "us-east-2", v130Target(), awssdk.Config{Region: "us-east-1"}, &warn)
+	if got != mlReplica || os.Getenv("KM_MODEL_LIBRARY_BUCKET") != mlReplica {
+		t.Fatalf("got %q env %q, want %q", got, os.Getenv("KM_MODEL_LIBRARY_BUCKET"), mlReplica)
+	}
+	if heads["us-east-2"].calls != 1 || heads["us-east-1"].calls != 0 {
+		t.Errorf("HeadBucket calls: regional %d primary %d", heads["us-east-2"].calls, heads["us-east-1"].calls)
+	}
+	if strings.Join(*regions, ",") != "us-east-2" {
+		t.Errorf("policy clients built in %v, want [us-east-2]", *regions)
+	}
+	if warn.Len() != 0 {
+		t.Errorf("unexpected output %q", warn.String())
+	}
+}
+
+// Each failed condition falls back to the primary, naming the failure and its
+// fix in one warning, and never exports the regional bucket.
+func TestApplyModelLibraryExportForLaunch_V130LinkFallsBackToPrimary(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		headErr   error
+		policies  map[string]string
+		policyErr error
+		want      []string
+	}{
+		{name: "bucket missing", headErr: &s3types.NotFound{}, want: []string{"does not exist", "km models region add us-east-2"}},
+		{name: "bucket unreachable", headErr: errors.New("access denied"), want: []string{"not reachable"}},
+		{name: "no grant (no policy)", policies: map[string]string{}, want: []string{`"east2"`, "km account register east2"}},
+		{name: "another link's grant only", policies: map[string]string{mlReplica: grantPolicy("km-account-link-other-models-read")}, want: []string{"km account register east2"}},
+		{name: "policy unreadable", policyErr: errors.New("AccessDenied"), want: []string{"policy could not be read", "AccessDenied"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+			regionHeads(t, nil, tc.headErr)
+			regions := regionPolicies(t, tc.policies, tc.policyErr)
+			var warn bytes.Buffer
+			got := applyModelLibraryExportForLaunch(context.Background(), linkedMLConfig(), "us-east-2", v130Target(), awssdk.Config{Region: "us-east-1"}, &warn)
+			if got != mlPrimary || os.Getenv("KM_MODEL_LIBRARY_BUCKET") != mlPrimary {
+				t.Fatalf("got %q env %q, want primary %q", got, os.Getenv("KM_MODEL_LIBRARY_BUCKET"), mlPrimary)
+			}
+			msg := warn.String()
+			if strings.Count(msg, "\n") != 1 || !strings.Contains(msg, mlReplica) || !strings.Contains(msg, "falling back") {
+				t.Errorf("warning = %q", msg)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(msg, w) {
+					t.Errorf("warning %q lacks %q", msg, w)
+				}
+			}
+			for _, r := range *regions {
+				if r != "us-east-2" {
+					t.Errorf("policy client built in %s, want us-east-2", r)
+				}
+			}
+			if tc.headErr != nil && len(*regions) != 0 {
+				t.Error("policy read attempted although HeadBucket failed")
+			}
+		})
+	}
+}
+
+// A v1.2.0 link never touches the regional bucket: no regional HeadBucket, no
+// policy read.
+func TestApplyModelLibraryExportForLaunch_V120LinkNeverChecksRegional(t *testing.T) {
+	t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+	heads := regionHeads(t, nil, nil)
+	regions := regionPolicies(t, map[string]string{}, nil)
+	target := &LaunchTarget{LinkName: "east2", Region: "us-east-2", GPULauncherModuleVersion: "v1.2.0"}
+	got := applyModelLibraryExportForLaunch(context.Background(), linkedMLConfig(), "us-east-2", target, awssdk.Config{Region: "us-east-1"}, nil)
+	if got != mlPrimary {
+		t.Fatalf("got %q, want primary", got)
+	}
+	if heads["us-east-2"].calls != 0 || len(*regions) != 0 {
+		t.Errorf("regional bucket checked: head %d, policy clients %v", heads["us-east-2"].calls, *regions)
 	}
 }

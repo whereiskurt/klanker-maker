@@ -142,8 +142,9 @@ func TestInit_PrimaryOnlyModuleSkippedInOtherRegion(t *testing.T) {
 }
 
 // The create-handler's HeadBucket grant must cover every library bucket of this
-// install (primary and replicas, one per region label) and nothing more: action
-// exactly s3:ListBucket, resource exactly the prefix/account pattern whose only
+// install (primary and replicas, one per region label) and nothing more: actions
+// exactly s3:ListBucket (HeadBucket) and s3:GetBucketPolicy (the linked-launch
+// grant check), resource exactly the prefix/account pattern whose only
 // wildcard is the trailing region label.
 func TestCreateHandlerModule_ModelLibraryHeadCoversReplicas(t *testing.T) {
 	b, err := os.ReadFile(filepath.Join("..", "..", "..", "infra", "modules", "create-handler", "v1.0.0", "main.tf"))
@@ -162,8 +163,8 @@ func TestCreateHandlerModule_ModelLibraryHeadCoversReplicas(t *testing.T) {
 	if !strings.Contains(block, `count = var.model_library_bucket != "" ? 1 : 0`) {
 		t.Error("model_library_head must stay count-gated on var.model_library_bucket")
 	}
-	if strings.Count(block, "Action") != 1 || !strings.Contains(block, `Action   = ["s3:ListBucket"]`) {
-		t.Errorf("action must be exactly s3:ListBucket:\n%s", block)
+	if strings.Count(block, "Action") != 1 || !strings.Contains(block, `Action   = ["s3:ListBucket", "s3:GetBucketPolicy"]`) {
+		t.Errorf("actions must be exactly s3:ListBucket and s3:GetBucketPolicy:\n%s", block)
 	}
 	const want = `Resource = "arn:aws:s3:::${var.resource_prefix}-models-${data.aws_caller_identity.current.account_id}-*"`
 	if strings.Count(block, "Resource") != 1 || !strings.Contains(block, want) {

@@ -446,6 +446,9 @@ func RunAccountRegister(cfg *config.Config, opts AccountRegisterOpts, repoRoot s
 	} else {
 		fmt.Fprintln(out, "Model library bucket not configured (application account unset) — skipping the library read grant.")
 	}
+	if err := grantLinkRegionalModelLibrary(ctx, cfg, awsCfg, opts.Name, link.Region, link.BoxRoleARN, link.GPULauncherModuleVersion, out); err != nil {
+		return err
+	}
 
 	linkCfg := config.LaunchAccountConfig{
 		AccountID:         link.AccountID,
@@ -651,22 +654,23 @@ func regenerateAccountLinkUnit(unitDir, moduleSource, name string, cfg *config.C
 		subnetID = link.SubnetIDs[0]
 	}
 	hcl := GenerateAccountLinkHCL(AccountLinkHCLParams{
-		Name:                  name,
-		ModuleSource:          moduleSource,
-		StateBucket:           link.StateBucket,
-		StateKey:              link.StateKey,
-		LockTable:             link.LockTable,
-		Region:                link.Region,
-		ResourcePrefix:        cfg.GetResourcePrefix(),
-		TrustAccountID:        link.AccountID, // placeholder — destroy does not depend on this value's correctness
-		ExternalID:            "regenerated-for-destroy",
-		InstanceTypes:         link.InstanceTypes,
-		SubnetID:              subnetID,
-		SecurityGroupID:       link.SecurityGroupID,
-		AZCount:               len(link.SubnetIDs),
-		ProvisionEFS:          link.EFSID != "",
-		NameSuffix:            linkNameSuffix(cfg.GetResourcePrefix(), name, link.LauncherRoleARN),
-		ModelLibraryBucketARN: modelLibraryBucketARN(cfg),
+		Name:                          name,
+		ModuleSource:                  moduleSource,
+		StateBucket:                   link.StateBucket,
+		StateKey:                      link.StateKey,
+		LockTable:                     link.LockTable,
+		Region:                        link.Region,
+		ResourcePrefix:                cfg.GetResourcePrefix(),
+		TrustAccountID:                link.AccountID, // placeholder — destroy does not depend on this value's correctness
+		ExternalID:                    "regenerated-for-destroy",
+		InstanceTypes:                 link.InstanceTypes,
+		SubnetID:                      subnetID,
+		SecurityGroupID:               link.SecurityGroupID,
+		AZCount:                       len(link.SubnetIDs),
+		ProvisionEFS:                  link.EFSID != "",
+		NameSuffix:                    linkNameSuffix(cfg.GetResourcePrefix(), name, link.LauncherRoleARN),
+		ModelLibraryBucketARN:         modelLibraryBucketARN(cfg),
+		ModelLibraryRegionalBucketARN: modelLibraryRegionalBucketARN(cfg, link.Region),
 	})
 	if err := os.MkdirAll(unitDir, 0o700); err != nil {
 		return fmt.Errorf("creating unit directory: %w", err)
@@ -711,6 +715,9 @@ func RunAccountRm(cfg *config.Config, opts AccountRmOpts, repoRoot string, in io
 	if cfg.GetModelLibraryBucket() != "" {
 		fmt.Fprintf(out, "  - model library read grant (%s)\n", modelLibraryGrantSid(cfg.GetResourcePrefix(), opts.Name))
 	}
+	if regional := cfg.GetModelLibraryRegionalBucket(link.Region); regional != "" {
+		fmt.Fprintf(out, "  - regional model library read grant on %s, if the bucket exists (%s)\n", regional, modelLibraryGrantSid(cfg.GetResourcePrefix(), opts.Name))
+	}
 	fmt.Fprintf(out, "  - external id parameter (%s)\n", link.ExternalIDSSM)
 	fmt.Fprintf(out, "  - km-config.yaml launch_accounts.%s entry\n", opts.Name)
 	if opts.TargetAWSProfile != "" {
@@ -747,6 +754,12 @@ func RunAccountRm(cfg *config.Config, opts AccountRmOpts, repoRoot string, in io
 		if err := RemoveArtifactsReadGrant(ctx, s3API, libBucket, modelLibraryGrantSid(cfg.GetResourcePrefix(), opts.Name)); err != nil {
 			return fmt.Errorf("removing model library grant: %w", err)
 		}
+	}
+
+	// 1c. Remove the regional model library grant in the link's region
+	// (idempotent; a bucket that was never created, or is already gone, is fine).
+	if err := revokeLinkRegionalModelLibrary(ctx, cfg, homeAWSCfg, opts.Name, link.Region); err != nil {
+		return err
 	}
 
 	// 2. Delete the secure parameter (idempotent).
@@ -874,4 +887,78 @@ func newAccountRmCmd(cfg *config.Config) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.Yes, "yes", false, "skip the confirmation prompt")
 	cmd.Flags().BoolVar(&opts.Verbose, "verbose", false, "stream terragrunt output")
 	return cmd
+}
+
+// regionalModelLibraryPolicyClient returns a bucket-policy client for a bucket
+// in region. It is the register/rm counterpart of NewModelsRegionPolicyS3Func,
+// built from the caller's own home credentials (the --aws-profile the operator
+// chose) rather than klanker-terraform, re-targeted at the bucket's region: S3
+// answers a bucket-policy call sent to another region with a 301.
+func regionalModelLibraryPolicyClient(homeAWSCfg awssdk.Config, region string) ArtifactsPolicyS3API {
+	regional := homeAWSCfg.Copy()
+	regional.Region = region
+	return NewArtifactsPolicyS3Client(regional)
+}
+
+// grantLinkRegionalModelLibrary writes the link's read grant on the library's
+// copy in the link's own region, when that copy exists and the link's box role
+// can use it (gpu-launcher-account >= modelLibraryRegionalGrantMinLauncher;
+// an older box role's permissions boundary denies the regional bucket, so the
+// grant would read as access it does not have). A link in the primary region
+// has no regional copy. A missing bucket is not an error: `km models region add`
+// grants every eligible link in its region when it creates the bucket.
+//
+// A HeadBucket that fails for any other reason warns and leaves the grant
+// unwritten rather than failing the registration: a create offers a linked box
+// the regional bucket only after reading this very grant back from the bucket
+// policy, so a skipped grant costs the box an in-region read, never its library.
+func grantLinkRegionalModelLibrary(ctx context.Context, cfg *config.Config, homeAWSCfg awssdk.Config, name, region, boxRoleARN, launcherVersion string, out io.Writer) error {
+	bucket := cfg.GetModelLibraryRegionalBucket(region)
+	if bucket == "" {
+		return nil
+	}
+	if !launcherVersionAtLeast(launcherVersion, modelLibraryRegionalGrantMinLauncher) {
+		fmt.Fprintf(out, "Link %s records gpu-launcher-account %q, older than %s: its box role cannot read the regional model library %s, "+
+			"so no grant is written there (its boxes read the primary bucket). Upgrade: km account add %s --force, then km account register %s\n",
+			name, launcherVersion, modelLibraryRegionalGrantMinLauncher, bucket, name, name)
+		return nil
+	}
+	head := modelLibraryHeaderIn(homeAWSCfg, region)
+	if head == nil {
+		fmt.Fprintf(out, "[warn] could not check the regional model library %s; no grant written there (re-run km account register %s)\n", bucket, name)
+		return nil
+	}
+	if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket)}); err != nil {
+		if isS3BucketNotFound(err) {
+			fmt.Fprintf(out, "Regional model library %s (%s) does not exist yet; km models region add %s creates it and grants this link\n", bucket, region, region)
+			return nil
+		}
+		fmt.Fprintf(out, "[warn] regional model library %s is not reachable (%v); no grant written there (re-run km account register %s)\n", bucket, err, name)
+		return nil
+	}
+	sid := modelLibraryGrantSid(cfg.GetResourcePrefix(), name)
+	if err := UpsertArtifactsReadGrant(ctx, regionalModelLibraryPolicyClient(homeAWSCfg, region), bucket, sid, boxRoleARN); err != nil {
+		return fmt.Errorf("granting regional model library read access on %s: %w", bucket, err)
+	}
+	fmt.Fprintf(out, "Granted link %s read access to the regional model library %s\n", name, bucket)
+	return nil
+}
+
+// revokeLinkRegionalModelLibrary removes the link's grant from the library's
+// copy in the link's region. It runs whatever the link's launcher version: a
+// grant written under any version must not outlive the link. A bucket that does
+// not exist has no grant to remove.
+func revokeLinkRegionalModelLibrary(ctx context.Context, cfg *config.Config, homeAWSCfg awssdk.Config, name, region string) error {
+	bucket := cfg.GetModelLibraryRegionalBucket(region)
+	if bucket == "" {
+		return nil
+	}
+	sid := modelLibraryGrantSid(cfg.GetResourcePrefix(), name)
+	if err := RemoveArtifactsReadGrant(ctx, regionalModelLibraryPolicyClient(homeAWSCfg, region), bucket, sid); err != nil {
+		if isS3BucketNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("removing regional model library grant on %s: %w", bucket, err)
+	}
+	return nil
 }

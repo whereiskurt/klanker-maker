@@ -71,24 +71,23 @@ func modelLibraryExportFor(ctx context.Context, bucket string, head modelLibrary
 
 // modelLibraryBucketForLaunch picks the library bucket a create offers to the
 // box, by LAUNCH region (the link's region for a linked launch, else the
-// profile's): a replica from model_library.replica_regions when one is listed
-// for that region, else the primary. The result then goes through the same
-// HeadBucket (and link-version) gate as before, so a listed replica that does
-// not exist yet is withheld, not exported.
+// profile's): the regional copy when that region is a library region
+// (cfg.GetModelLibraryBucketForRegion), else the primary. The result then goes
+// through HeadBucket (applyModelLibraryExportForLaunch), so a regional bucket
+// that does not exist yet is withheld, not exported.
 //
-// A linked launch always keeps the PRIMARY bucket: its box reads the library
-// through grants that name the primary bucket's ARN (gpu-launcher-account
-// v1.2.0's model_library_bucket_arn and the bucket policy `km account
-// register` writes), so a replica would be unreadable. It reads the primary
-// cross-region instead, and info says why once.
-//
-// A home launch needs no such care: the ec2spot grant and the service.hcl
-// input are both rendered from KM_MODEL_LIBRARY_BUCKET, i.e. this value.
+// A linked launch takes the regional bucket only when the link records
+// gpu-launcher-account >= modelLibraryRegionalGrantMinLauncher (v1.3.0): an
+// older box role names only the primary bucket in its policy and its
+// permissions boundary, so a regional bucket would be unreadable. Such a box
+// reads the primary cross-region, and info says why and how to upgrade, once.
+// A link below the library minimum itself is left to the primary's own gate,
+// which withholds the library and says so.
 //
 // bucketRegion is "" for the primary bucket (HeadBucket with the create's own
-// client, as before) and the launch region for a replica: S3 answers a
+// client, as before) and the launch region for a regional bucket: S3 answers a
 // HeadBucket sent to the wrong region with a 301, which would withhold an
-// existing replica.
+// existing bucket.
 func modelLibraryBucketForLaunch(cfg *config.Config, region string, target *LaunchTarget, info io.Writer) (bucket, bucketRegion string) {
 	if info != nil {
 		for _, w := range cfg.ModelLibraryReplicaRegionWarnings() {
@@ -100,39 +99,81 @@ func modelLibraryBucketForLaunch(cfg *config.Config, region string, target *Laun
 	if chosen == primary {
 		return chosen, ""
 	}
-	if target == nil {
-		return chosen, region
+	if target != nil && !launcherVersionAtLeast(target.GPULauncherModuleVersion, modelLibraryRegionalGrantMinLauncher) {
+		if info != nil && launcherVersionAtLeast(target.GPULauncherModuleVersion, modelLibraryMinLauncherVersion) {
+			fmt.Fprintf(info, "  [info] model library: launch account %q records gpu-launcher-account %s, older than %s, so its box role "+
+				"can read only the primary bucket; reading %s cross-region instead of %s (upgrade: km account add %s --force, then km account register %s)\n",
+				target.LinkName, target.GPULauncherModuleVersion, modelLibraryRegionalGrantMinLauncher, primary, chosen, target.LinkName, target.LinkName)
+		}
+		return primary, ""
 	}
-	if info != nil {
-		fmt.Fprintf(info, "  [info] model library: launch account %q is in %s, which lists replica %s, but linked boxes are granted only the primary bucket; "+
-			"reading %s cross-region (replica reads for linked boxes need replica grants)\n",
-			target.LinkName, region, chosen, primary)
-	}
-	return primary, ""
+	return chosen, region
 }
 
 // applyModelLibraryExportForLaunch is the create-time entry point: it picks the
 // bucket for the launch region (modelLibraryBucketForLaunch) and exports it via
-// applyModelLibraryExport. A replica that fails its HeadBucket (missing or
-// unreachable) never costs the box the library: one warning names the replica,
-// then the PRIMARY bucket goes through the same HeadBucket + link gate. Only
-// when the primary also fails is the library withheld.
+// applyModelLibraryExport. A regional bucket is exported only when the box can
+// read it (regionalModelLibraryUsable); otherwise one warning names the
+// regional bucket, the condition that failed and its fix, then the PRIMARY
+// bucket goes through the same HeadBucket + link gate. Only when the primary
+// also fails is the library withheld.
 func applyModelLibraryExportForLaunch(ctx context.Context, cfg *config.Config, region string, target *LaunchTarget, awsCfg awssdk.Config, warn io.Writer) string {
 	bucket, bucketRegion := modelLibraryBucketForLaunch(cfg, region, target, warn)
 	if bucketRegion == "" {
 		return applyModelLibraryExport(ctx, bucket, modelLibraryHeaderIn(awsCfg, ""), target, warn)
 	}
-	if export, reason := modelLibraryExportFor(ctx, bucket, modelLibraryHeaderIn(awsCfg, bucketRegion), target); export != "" {
-		os.Setenv("KM_MODEL_LIBRARY_BUCKET", export) //nolint:errcheck
-		return export
+	if reason := regionalModelLibraryUsable(ctx, cfg, bucket, bucketRegion, target, awsCfg); reason == "" {
+		os.Setenv("KM_MODEL_LIBRARY_BUCKET", bucket) //nolint:errcheck
+		return bucket
 	} else if warn != nil {
-		if reason == "" {
-			reason = "not usable"
-		}
-		fmt.Fprintf(warn, "  [warn] model library replica %s (%s) is unavailable, falling back to the primary bucket %s: %s\n",
-			bucket, bucketRegion, cfg.GetModelLibraryBucket(), reason)
+		fmt.Fprintf(warn, "  [warn] model library: regional bucket %s (%s) %s; falling back to the primary bucket %s\n",
+			bucket, bucketRegion, reason, cfg.GetModelLibraryBucket())
 	}
 	return applyModelLibraryExport(ctx, cfg.GetModelLibraryBucket(), modelLibraryHeaderIn(awsCfg, ""), target, warn)
+}
+
+// regionalModelLibraryUsable reports why a box may NOT be offered the regional
+// bucket, or "" when it may. Every call is made with a client in the bucket's
+// own region. A box must never be told about a bucket it cannot read:
+// km-serve fails closed on a library read error, so an unreadable export takes
+// vLLM down.
+//
+//   - The bucket must exist (HeadBucket). Fix: km models region add <region>.
+//   - For a linked launch, the bucket policy must carry this link's grant
+//     (Sid modelLibraryGrantSid): the box role is in another account, so its
+//     own identity grant (gpu-launcher-account v1.3.0) is not enough. Fix:
+//     km account register <link>. A policy that cannot be read counts as no
+//     grant: the check proves access, it does not assume it.
+//
+// A home launch needs only the first: the ec2spot grant and the service.hcl
+// input are both rendered from KM_MODEL_LIBRARY_BUCKET, i.e. this bucket.
+func regionalModelLibraryUsable(ctx context.Context, cfg *config.Config, bucket, region string, target *LaunchTarget, awsCfg awssdk.Config) string {
+	head := modelLibraryHeaderIn(awsCfg, region)
+	if head == nil {
+		return "could not be checked"
+	}
+	if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket)}); err != nil {
+		if isS3BucketNotFound(err) {
+			return fmt.Sprintf("does not exist (create it: km models region add %s)", region)
+		}
+		return fmt.Sprintf("is not reachable (%v)", err)
+	}
+	if target == nil {
+		return ""
+	}
+	regional := awsCfg.Copy()
+	regional.Region = region
+	doc, err := getArtifactsPolicyDocument(ctx, NewArtifactsPolicyS3Client(regional), bucket)
+	if err != nil {
+		return fmt.Sprintf("policy could not be read to confirm launch account %q's grant (%v)", target.LinkName, err)
+	}
+	sid := modelLibraryGrantSid(cfg.GetResourcePrefix(), target.LinkName)
+	for _, st := range doc.Statement {
+		if st.Sid == sid {
+			return ""
+		}
+	}
+	return fmt.Sprintf("grants launch account %q no read access (km account register %s writes the grant)", target.LinkName, target.LinkName)
 }
 
 // modelLibraryHeaderIn builds the HeadBucket client for a bucket in region
