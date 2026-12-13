@@ -8,6 +8,7 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
 	kmaws "github.com/whereiskurt/klanker-maker/pkg/aws"
 	"github.com/whereiskurt/klanker-maker/pkg/modellib"
@@ -70,6 +71,10 @@ func TestMain(m *testing.M) {
 	// (save/restore).
 	NewSharedCredStoreFunc = func(context.Context, *config.Config) (*sharedCredStore, error) { return nil, nil }
 
+	// Launch AMI: slug resolution and BDM lookups fail unless a test installs a
+	// fake, so no test reaches EC2.
+	NewAMIResolverEC2Func = func(awssdk.Config) kmaws.EC2AMIAPI { return failingAMIResolver{} }
+
 	// Model library export decision: no S3 in tests (nil ⇒ no export).
 	newModelLibraryHeader = func(awssdk.Config) modelLibraryBucketHeader { return nil }
 
@@ -125,4 +130,23 @@ func TestMain(m *testing.M) {
 	}
 
 	os.Exit(m.Run())
+}
+
+// failingAMIResolver is TestMain's EC2 AMI client: every call fails loudly.
+type failingAMIResolver struct{}
+
+func (failingAMIResolver) CreateImage(context.Context, *ec2.CreateImageInput, ...func(*ec2.Options)) (*ec2.CreateImageOutput, error) {
+	return nil, errors.New("test: EC2 AMI client not faked")
+}
+func (failingAMIResolver) DescribeImages(context.Context, *ec2.DescribeImagesInput, ...func(*ec2.Options)) (*ec2.DescribeImagesOutput, error) {
+	return nil, errors.New("test: EC2 AMI client not faked")
+}
+func (failingAMIResolver) DeregisterImage(context.Context, *ec2.DeregisterImageInput, ...func(*ec2.Options)) (*ec2.DeregisterImageOutput, error) {
+	return nil, errors.New("test: EC2 AMI client not faked")
+}
+func (failingAMIResolver) CopyImage(context.Context, *ec2.CopyImageInput, ...func(*ec2.Options)) (*ec2.CopyImageOutput, error) {
+	return nil, errors.New("test: EC2 AMI client not faked")
+}
+func (failingAMIResolver) CreateTags(context.Context, *ec2.CreateTagsInput, ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
+	return nil, errors.New("test: EC2 AMI client not faked")
 }

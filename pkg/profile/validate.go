@@ -1066,8 +1066,9 @@ func validateDesktop(p *SandboxProfile) []ValidationError {
 	// --- AMI / Ubuntu-only guard ---
 	ami := p.Spec.Runtime.AMI
 	switch {
-	case strings.HasPrefix(ami, "ubuntu-"):
-		// Known Ubuntu slug — OK; KasmVNC ships noble + jammy debs
+	case strings.HasPrefix(ami, "ubuntu-"), strings.HasPrefix(ami, "dlami-ubuntu-"):
+		// Known Ubuntu slug — OK; KasmVNC ships noble + jammy debs. The DLAMI
+		// slug resolves (at km create) to AWS's Ubuntu-based GPU image.
 	case rawAMIIDPatternLocal.MatchString(ami):
 		// Raw AMI ID — cannot determine OS family offline; emit a WARN so the
 		// operator is aware but validation does not block create.

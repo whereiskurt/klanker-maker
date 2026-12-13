@@ -25,8 +25,8 @@ metadata:
   # cannot decrypt home-account SOPS bundles, and the broker's boot check would
   # abort the boot.
   #
-  # The AMI is the us-east-1 DLAMI that base/gpu/serve pins (public, so it
-  # launches in the link account too). No azPreference: a link's AZs are set at
+  # The AMI is base/gpu/serve's dlami-ubuntu-24.04 slug, which km create
+  # resolves in us-east-1 through the link. No azPreference: a link's AZs are set at
   # enrollment and AZ names map differently per account, so the capacity
   # sweep ranks the link's own AZs instead.
 
@@ -42,7 +42,6 @@ spec:
   # Bool zero-value trap (Phase 117 Pitfall 2): mixed-bool runtime block in the LEAF.
   runtime:
     launchAccount: mgmt-use1
-    ami: ami-0a9d213b92dabc044
     instanceType: g6e.4xlarge
     region: us-east-1
     spot: false
