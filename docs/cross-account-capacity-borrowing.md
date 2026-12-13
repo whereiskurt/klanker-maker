@@ -531,6 +531,14 @@ km doctor 2>&1 | grep "Launch Account"     # expect all four green
 km create ... --launch-account <name>
 ```
 
+**Regional model library (`gpu-launcher-account` v1.3.0).** v1.3.0 lets a link's boxes
+read the model library bucket in the link's region. Upgrading a link: with no running
+boxes on it, `km account add <link> --force`, then `km account register <link>` (which
+writes the link's grant on the regional bucket; `km account rm` revokes it). A linked
+launch uses the regional bucket only when the link is v1.3.0 or later, the bucket exists
+and is owned by the application account, and its policy carries the link's grant;
+otherwise it reads the primary and warns with the fix. See `docs/heretic.md` § Regions.
+
 **Sidecar-only (`km init --sidecars`) is not sufficient for any of the above.** Nothing in
 this phase changed a sandbox-side helper binary; every change here is either operator-binary,
 Lambda + IAM, or target-account Terraform.
