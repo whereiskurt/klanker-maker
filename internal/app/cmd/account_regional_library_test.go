@@ -299,7 +299,9 @@ func TestAccountRegisterAndRm_RegionalCallsNameApplicationAccount(t *testing.T) 
 }
 
 // A same-named regional bucket owned by another account gets no grant on
-// register, and rm refuses it with a clear error rather than touching it.
+// register. rm does not touch it either, but only warns: the earlier removal
+// steps have already run by then, so aborting would leave the link half
+// removed.
 func TestAccountRegisterAndRm_RegionalBucketOwnedElsewhere(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -322,27 +324,38 @@ func TestAccountRegisterAndRm_RegionalBucketOwnedElsewhere(t *testing.T) {
 		t.Errorf("output does not name the ownership failure:\n%s", out.String())
 	}
 
-	err := rmEast2Err(t, map[string]string{regLibRegional: `{"Version":"2012-10-17","Statement":[]}`}, "999988887777")
-	if err == nil || !strings.Contains(err.Error(), regLibRegional) || !strings.Contains(err.Error(), "not owned by the application account") {
-		t.Errorf("rm error = %v, want an ownership error naming %s", err, regLibRegional)
+	rmOut, ssmc, err := rmEast2Run(t, map[string]string{regLibRegional: `{"Version":"2012-10-17","Statement":[]}`}, "999988887777")
+	if err != nil {
+		t.Fatalf("rm must finish despite the regional bucket, got %v", err)
+	}
+	if !strings.Contains(rmOut, "[warn]") || !strings.Contains(rmOut, regLibRegional) || !strings.Contains(rmOut, "not owned by the application account") {
+		t.Errorf("rm output does not warn about %s:\n%s", regLibRegional, rmOut)
+	}
+	if strings.Join(ssmc.DeleteCalls, ",") != "/km/launch-accounts/east2/external-id" {
+		t.Errorf("rm stopped before deleting the external id parameter: %v", ssmc.DeleteCalls)
+	}
+	if !strings.Contains(rmOut, `Removed launch account link "east2"`) {
+		t.Errorf("rm did not remove the km-config.yaml entry:\n%s", rmOut)
 	}
 }
 
 func rmEast2WithStore(t *testing.T, policies map[string]string, regionalOwner string) {
 	t.Helper()
-	if err := rmEast2Err(t, policies, regionalOwner); err != nil {
+	if _, _, err := rmEast2Run(t, policies, regionalOwner); err != nil {
 		t.Fatalf("RunAccountRm: %v", err)
 	}
 }
 
-// rmEast2Err runs rm for east2 against policies, keeping the policy-client
+// rmEast2Run runs rm for east2 against policies, keeping the policy-client
 // seam already installed when regionalOwner is "" and installing an
-// owner-enforcing one otherwise.
-func rmEast2Err(t *testing.T, policies map[string]string, regionalOwner string) error {
+// owner-enforcing one otherwise. It returns rm's output and the SSM mock, so
+// a caller can see how far rm got.
+func rmEast2Run(t *testing.T, policies map[string]string, regionalOwner string) (string, *mockAccountSSM, error) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	origPol := cmd.NewArtifactsPolicyS3Client
-	installAccountRmSeams(t, &mockArtifactsPolicyS3{}, &mockAccountSSM{}, &mockAccountRmRunner{FailIfCalled: t},
+	ssmc := &mockAccountSSM{}
+	installAccountRmSeams(t, &mockArtifactsPolicyS3{}, ssmc, &mockAccountRmRunner{FailIfCalled: t},
 		&mockPurgeBucketS3{FailIfCalled: t}, &mockPurgeLockTableDynamoDB{FailIfCalled: t})
 	cmd.NewArtifactsPolicyS3Client = origPol // keep the caller's regional store
 	if regionalOwner != "" {
@@ -355,5 +368,7 @@ func rmEast2Err(t *testing.T, policies map[string]string, regionalOwner string) 
 		AccountID: "222233334444", Region: "us-east-2", BoxRoleARN: regLibBoxRole,
 		ExternalIDSSM: "/km/launch-accounts/east2/external-id", GPULauncherModuleVersion: "v1.3.0",
 	}}
-	return cmd.RunAccountRm(cfg, baseRmOpts("east2"), repoRoot, strings.NewReader(""), &discardWriter{})
+	var out bytes.Buffer
+	err := cmd.RunAccountRm(cfg, baseRmOpts("east2"), repoRoot, strings.NewReader(""), &out)
+	return out.String(), ssmc, err
 }

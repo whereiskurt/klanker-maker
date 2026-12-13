@@ -780,8 +780,14 @@ func RunAccountRm(cfg *config.Config, opts AccountRmOpts, repoRoot string, in io
 
 	// 1c. Remove the regional model library grant in the link's region
 	// (idempotent; a bucket that was never created, or is already gone, is fine).
+	// Any other failure only warns: the grants above are already gone, and
+	// aborting here would leave the link half removed, with its km-config.yaml
+	// entry and external id still in place. A statement left behind names only
+	// the link's box role, and the warning says which bucket to clean by hand.
 	if err := revokeLinkRegionalModelLibrary(ctx, cfg, homeAWSCfg, opts.Name, link.Region); err != nil {
-		return err
+		fmt.Fprintf(out, "  [warn] regional model library grant not removed from %s: %v\n"+
+			"         continuing; if the bucket is yours, remove statement %s from its policy by hand\n",
+			cfg.GetModelLibraryRegionalBucket(link.Region), err, modelLibraryGrantSid(cfg.GetResourcePrefix(), opts.Name))
 	}
 
 	// 2. Delete the secure parameter (idempotent).
