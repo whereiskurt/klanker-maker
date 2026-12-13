@@ -84,3 +84,28 @@ func prepareLaunchAMI(ctx context.Context, base aws.Config, target *LaunchTarget
 	}
 	return devices, nil
 }
+
+// resolveAMIAndCompile is runCreate's first compile, preceded by the launch-AMI
+// step: a create-time slug is resolved to the launch region's image id, and a raw
+// image's block device names are read, before anything reaches the compiler. The
+// compiler refuses an unresolved slug, so compiling first failed every profile
+// that inherits dlami-ubuntu-24.04 (all of profiles/gpu-*). The returned device
+// names are the ones the AZ sweep compiles with; runCreate resolves nothing else.
+//
+// Docker ignores the AMI, so it compiles the profile as written and builds no
+// client.
+func resolveAMIAndCompile(ctx context.Context, base aws.Config, target *LaunchTarget, region, substrate string, p *profile.SandboxProfile, sandboxID string, onDemand bool, network *compiler.NetworkConfig, out io.Writer) (*compiler.CompiledArtifacts, []string, error) {
+	var devices []string
+	if substrate != "docker" {
+		var err error
+		devices, err = prepareLaunchAMI(ctx, base, target, region, p, out)
+		if err != nil {
+			return nil, nil, fmt.Errorf("launch AMI: %w", err)
+		}
+	}
+	artifacts, err := compiler.Compile(p, sandboxID, onDemand, network, devices)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to compile profile: %w", err)
+	}
+	return artifacts, devices, nil
+}

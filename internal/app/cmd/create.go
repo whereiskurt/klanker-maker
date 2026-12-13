@@ -1133,12 +1133,17 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 
 	// Step 7: Compile profile into Terragrunt/Docker artifacts.
 	// For docker substrate, compile once and dispatch immediately — no AZ retry loop needed.
-	// Docker substrate does not use EBS volumes — BDM lookup is not needed; pass nil.
+	// For every other substrate, a create-time AMI slug (dlami-ubuntu-24.04) is resolved
+	// to the launch region's image id first, and (Phase 56.1) a raw image's block device
+	// mappings are read once, before the AZ retry loop, so the compiler can pick a
+	// non-colliding device name for an additional EBS volume. Docker ignores the AMI.
+	var amiBDMDevices []string
 	{
-		artifacts, err := compiler.Compile(resolvedProfile, sandboxID, onDemand, network, nil)
+		artifacts, devices, err := resolveAMIAndCompile(ctx, awsCfg, launchTarget, region, substrate, resolvedProfile, sandboxID, onDemand, network, os.Stderr)
 		if err != nil {
-			return fmt.Errorf("failed to compile profile: %w", err)
+			return err
 		}
+		amiBDMDevices = devices
 		if substrate == "docker" {
 			return runCreateDocker(ctx, cfg, awsCfg, resolvedProfile, sandboxID, artifacts, verbose, noBedrock, aliasOverride, assignedNum)
 		}
@@ -1259,19 +1264,6 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 				}
 			}
 		}
-	}
-
-	// Resolve a create-time AMI slug (dlami-ubuntu-24.04) to the launch region's
-	// image id, then (Phase 56.1) look up a raw image's block device mappings once,
-	// before the AZ retry loop, so the compiler can pick a non-colliding device
-	// name for an additional EBS volume. Docker ignores the AMI entirely.
-	var amiBDMDevices []string
-	if substrate != "docker" {
-		devices, amiErr := prepareLaunchAMI(ctx, awsCfg, launchTarget, region, resolvedProfile, os.Stderr)
-		if amiErr != nil {
-			return fmt.Errorf("launch AMI: %w", amiErr)
-		}
-		amiBDMDevices = devices
 	}
 
 	// Phase 87 — Layer 2 AWS pre-flight: validate snapshot IDs, state, region, size.
