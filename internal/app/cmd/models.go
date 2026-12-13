@@ -100,7 +100,7 @@ A running home-account sandbox downloads the large files into incoming/; this
 command verifies each against Hugging Face's sha256 and promotes it into
 models/. Small files go laptop to S3 directly.`,
 	}
-	c.AddCommand(newModelsAddCmd(cfg), newModelsListCmd(cfg), newModelsShowCmd(cfg), newModelsUseCmd(cfg), newModelsRmCmd(cfg), newModelsSyncCmd(cfg))
+	c.AddCommand(newModelsAddCmd(cfg), newModelsListCmd(cfg), newModelsShowCmd(cfg), newModelsUseCmd(cfg), newModelsRmCmd(cfg), newModelsSyncCmd(cfg), newModelsRegionCmd(cfg))
 	return c
 }
 

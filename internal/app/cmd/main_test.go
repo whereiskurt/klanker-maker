@@ -91,6 +91,10 @@ func TestMain(m *testing.M) {
 		return nil, nil, errors.New("test: sandbox listing not faked")
 	}
 	modelsSOPSDecryptFunc = func(context.Context, string) (string, error) { return "", errors.New("test: sops not faked") }
+	NewModelsRegionRunnerFunc = func(string, string) ModelsRegionRunner { return failingModelsRegionRunner{} }
+	NewModelsRegionPolicyS3Func = func(context.Context, string) (ArtifactsPolicyS3API, error) {
+		return nil, errors.New("test: model library region S3 not faked")
+	}
 
 	// km-volumes state: km status asks the box over SSM only in production.
 	statusVolumeStateLookup = func(context.Context, *kmaws.SandboxRecord) *volumesState { return nil }
@@ -149,4 +153,16 @@ func (failingAMIResolver) CopyImage(context.Context, *ec2.CopyImageInput, ...fun
 }
 func (failingAMIResolver) CreateTags(context.Context, *ec2.CreateTagsInput, ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
 	return nil, errors.New("test: EC2 AMI client not faked")
+}
+
+// failingModelsRegionRunner keeps km models region add from reaching terragrunt
+// unless a test installs a fake runner.
+type failingModelsRegionRunner struct{}
+
+func (failingModelsRegionRunner) Plan(context.Context, string) error {
+	return errors.New("test: model library region runner not faked")
+}
+
+func (failingModelsRegionRunner) Apply(context.Context, string) error {
+	return errors.New("test: model library region runner not faked")
 }
