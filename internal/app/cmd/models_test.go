@@ -274,7 +274,7 @@ func newModelsHarness(t *testing.T, r fakeHFRepo) *modelsHarness {
 	})
 	mirrorPollInterval = 0
 	t.Setenv("HF_TOKEN", "")
-	NewModelLibraryS3Func = func(context.Context, *config.Config) (modellib.S3API, error) { return h.s3, nil }
+	NewModelLibraryS3Func = func(context.Context, *config.Config, string) (modellib.S3API, error) { return h.s3, nil }
 	NewHFClientFunc = func(tok string) modelsHF { h.hf.token = tok; return h.hf }
 	NewMirrorSSMFunc = func(context.Context, *config.Config) (SSMSendAPI, error) { h.ssmN++; return h.box, nil }
 	ListModelBoxesFunc = func(context.Context, *config.Config) ([]kmaws.SandboxRecord, map[string]string, error) {

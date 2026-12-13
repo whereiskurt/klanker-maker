@@ -80,7 +80,7 @@ func TestMain(m *testing.M) {
 
 	// km models: every external dependency fails loudly unless a test installs
 	// a fake (no AWS, no Hugging Face, no sops).
-	NewModelLibraryS3Func = func(context.Context, *config.Config) (modellib.S3API, error) {
+	NewModelLibraryS3Func = func(context.Context, *config.Config, string) (modellib.S3API, error) {
 		return nil, errors.New("test: model library S3 not faked")
 	}
 	NewHFClientFunc = func(string) modelsHF { return testNoHF{} }
