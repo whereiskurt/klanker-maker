@@ -537,7 +537,16 @@ boxes on it, `km account add <link> --force`, then `km account register <link>` 
 writes the link's grant on the regional bucket; `km account rm` revokes it). A linked
 launch uses the regional bucket only when the link is v1.3.0 or later, the bucket exists
 and is owned by the application account, and its policy carries the link's grant;
-otherwise it reads the primary and warns with the fix. See `docs/heretic.md` § Regions.
+otherwise it reads the primary and warns with the fix. After upgrading and registering
+the links, run `km init --dry-run=false` again: a remote `km create` decides from
+`toolchain/km-config.yaml`, which only a full `km init` uploads, so a `km init` that ran
+before `km account register` leaves the create-handler seeing the link at its old version,
+and remote linked creates keep reading the primary. On an install that already has a link,
+the link's region is a library region as soon as the new `km` runs; until
+`km models region add <region>` creates its bucket, `km doctor` WARNs, `km models add/use`
+print a regional warning, and home creates in that region make one HeadBucket and warn.
+That is expected: run `km models region add <region> --dry-run=false`, or ignore it. See
+`docs/heretic.md` § Regions.
 
 **Sidecar-only (`km init --sidecars`) is not sufficient for any of the above.** Nothing in
 this phase changed a sandbox-side helper binary; every change here is either operator-binary,

@@ -291,11 +291,24 @@ its grant on its region's bucket; fix with `km account register <link>`).
 toolchain and its `s3:GetBucketPolicy` grant on `{prefix}-models-{acct}-*`);
 per link on a pre-v1.3.0 module, `km account add <link> --force` with no
 running boxes on it, then `km account register <link>`; then
-`km models region add <region> --dry-run=false` and `km models sync`. The
-library bucket policy is written only by `km account register` (no Terraform
-module owns it, so `km init` never resets it); re-run register after
-re-enrolling a link. Existing sandboxes gain library access only when
-recreated.
+`km models region add <region> --dry-run=false` and `km models sync`; then
+`km init --dry-run=false` once more. That last `km init` matters: a remote
+`km create` decides from `toolchain/km-config.yaml`, which only a full
+`km init` uploads, so until it runs after `km account register` the
+create-handler still sees the link at its old version and a remote linked
+create reads the primary (with a warning). The library bucket policy is
+written only by `km account register` (no Terraform module owns it, so
+`km init` never resets it); re-run register after re-enrolling a link.
+Existing sandboxes gain library access only when recreated.
+
+**Expected right after the upgrade.** On an install that already has a link,
+the link's region becomes a library region as soon as the new `km` runs. Until
+`km models region add <region>` creates its bucket, `km doctor` WARNs on the
+regional checks, `km models add` and `km models use` print a regional warning,
+and a home `km create` in that region makes one extra HeadBucket and warns that
+it is reading the primary. None of this is an error: run
+`km models region add <region> --dry-run=false` (then `km models sync`), or
+ignore it if that region does not need a local copy.
 
 ## Testing an abliterated model (A/B)
 
