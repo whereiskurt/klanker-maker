@@ -12,6 +12,7 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
 	kmaws "github.com/whereiskurt/klanker-maker/pkg/aws"
@@ -30,11 +31,13 @@ type s3World struct {
 	failCopy   map[string]bool              // bucket -> CopyObject fails
 	failDelete map[string]bool              // bucket -> DeleteObject fails
 	clients    []string                     // region of every client handed out
+	owner      map[string]string            // bucket -> owning account; HeadBucket enforces ExpectedBucketOwner against it
+	headOwners []string                     // ExpectedBucketOwner of every HeadBucket
 }
 
 func newS3World() *s3World {
 	return &s3World{buckets: map[string]*modelsFakeS3{}, region: map[string]string{}, meta: map[string]map[string]string{},
-		failCopy: map[string]bool{}, failDelete: map[string]bool{}}
+		failCopy: map[string]bool{}, failDelete: map[string]bool{}, owner: map[string]string{}}
 }
 
 func (w *s3World) add(bucket, region string, f *modelsFakeS3) *modelsFakeS3 {
@@ -63,8 +66,13 @@ func (c *worldClient) bucket(b *string) (*modelsFakeS3, error) {
 }
 
 func (c *worldClient) HeadBucket(_ context.Context, in *s3.HeadBucketInput, _ ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+	c.w.headOwners = append(c.w.headOwners, awssdk.ToString(in.ExpectedBucketOwner))
 	if _, ok := c.w.buckets[awssdk.ToString(in.Bucket)]; !ok {
 		return nil, &s3types.NotFound{}
+	}
+	if o, ok := c.w.owner[awssdk.ToString(in.Bucket)]; ok && o != awssdk.ToString(in.ExpectedBucketOwner) {
+		// What S3 answers when ExpectedBucketOwner does not own the bucket.
+		return nil, &smithy.GenericAPIError{Code: "Forbidden", Message: "Forbidden"}
 	}
 	if _, err := c.bucket(in.Bucket); err != nil {
 		return nil, err
@@ -260,6 +268,34 @@ func TestModelsSync_MissingRegionalBucketNamesRegionAdd(t *testing.T) {
 	}
 	if !hasKey(w.buckets[testUse2Bucket], kmaws.ModelLibraryModelsPrefix+"org--model/aaaa/a.safetensors") {
 		t.Error("the present region was not synced")
+	}
+}
+
+// Every regional HeadBucket names the application account as the expected
+// owner, and a same-named bucket owned by another account is refused, named,
+// and never written to.
+func TestModelsSync_RegionalBucketOwnedElsewhereIsRefused(t *testing.T) {
+	h, w := newRegionalHarness(t, []string{"us-east-2"}, "us-east-2")
+	seedRevision(h.s3, "org--model", "aaaa", true)
+	w.owner[testUse2Bucket] = "999988887777"
+
+	out, err := h.run(t, "", "sync")
+	if err == nil {
+		t.Fatalf("sync used a bucket owned by another account:\n%s", out)
+	}
+	if !strings.Contains(err.Error(), testUse2Bucket) || !strings.Contains(err.Error(), "not owned by the application account 111122223333") {
+		t.Errorf("error does not name the bucket and owner: %v", err)
+	}
+	if len(w.buckets[testUse2Bucket].objs) != 0 {
+		t.Error("objects written to a bucket owned by another account")
+	}
+	for _, o := range w.headOwners {
+		if o != "111122223333" {
+			t.Errorf("HeadBucket ExpectedBucketOwner = %q, want 111122223333", o)
+		}
+	}
+	if len(w.headOwners) == 0 {
+		t.Error("no HeadBucket made")
 	}
 }
 

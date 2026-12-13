@@ -12,6 +12,7 @@ import (
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/whereiskurt/klanker-maker/internal/app/config"
 	"github.com/whereiskurt/klanker-maker/pkg/compiler"
@@ -378,5 +379,101 @@ func TestApplyModelLibraryExportForLaunch_V120LinkNeverChecksRegional(t *testing
 	}
 	if heads["us-east-2"].calls != 0 || len(*regions) != 0 {
 		t.Errorf("regional bucket checked: head %d, policy clients %v", heads["us-east-2"].calls, *regions)
+	}
+}
+
+// ======================== bucket ownership (ExpectedBucketOwner) ========================
+
+// ownedHead is a HeadBucket fake for a bucket owned by owner: like S3, it
+// answers 403 when the request's ExpectedBucketOwner names another account.
+type ownedHead struct {
+	owner string
+	seen  *[]string
+}
+
+func (h ownedHead) HeadBucket(_ context.Context, in *s3.HeadBucketInput, _ ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
+	*h.seen = append(*h.seen, awssdk.ToString(in.ExpectedBucketOwner))
+	if awssdk.ToString(in.ExpectedBucketOwner) != h.owner {
+		return nil, &smithy.GenericAPIError{Code: "Forbidden", Message: "Forbidden"}
+	}
+	return &s3.HeadBucketOutput{}, nil
+}
+
+// ownedPolicy is fakeRegionPolicyS3 for a bucket owned by owner.
+type ownedPolicy struct {
+	*fakeRegionPolicyS3
+	owner string
+}
+
+func (p ownedPolicy) GetBucketPolicy(ctx context.Context, in *s3.GetBucketPolicyInput, o ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
+	if awssdk.ToString(in.ExpectedBucketOwner) != p.owner {
+		p.owners = append(p.owners, awssdk.ToString(in.ExpectedBucketOwner))
+		return nil, &smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"}
+	}
+	return p.fakeRegionPolicyS3.GetBucketPolicy(ctx, in, o...)
+}
+
+// installOwnedRegional makes the us-east-2 regional bucket owned by headOwner
+// (HeadBucket) and policyOwner (GetBucketPolicy), carrying the east2 grant;
+// the primary in us-east-1 always exists. Returns the ExpectedBucketOwner
+// values each call sent.
+func installOwnedRegional(t *testing.T, headOwner, policyOwner string) (heads *[]string, pol *fakeRegionPolicyS3) {
+	t.Helper()
+	origHead, origPol := newModelLibraryHeader, NewArtifactsPolicyS3Client
+	t.Cleanup(func() { newModelLibraryHeader, NewArtifactsPolicyS3Client = origHead, origPol })
+	var seen []string
+	newModelLibraryHeader = func(c awssdk.Config) modelLibraryBucketHeader {
+		if c.Region == "us-east-2" {
+			return ownedHead{owner: headOwner, seen: &seen}
+		}
+		return &fakeLibHead{}
+	}
+	pol = &fakeRegionPolicyS3{policies: map[string]string{mlReplica: grantPolicy("km-account-link-east2-models-read")}}
+	NewArtifactsPolicyS3Client = func(awssdk.Config) ArtifactsPolicyS3API {
+		return ownedPolicy{fakeRegionPolicyS3: pol, owner: policyOwner}
+	}
+	return &seen, pol
+}
+
+// The regional HeadBucket and GetBucketPolicy both name the application
+// account as the bucket's expected owner.
+func TestApplyModelLibraryExportForLaunch_RegionalCallsNameApplicationAccount(t *testing.T) {
+	t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+	const app = "123456789012" // mlConfig's application account
+	heads, pol := installOwnedRegional(t, app, app)
+	got := applyModelLibraryExportForLaunch(context.Background(), linkedMLConfig(), "us-east-2", v130Target(), awssdk.Config{Region: "us-east-1"}, nil)
+	if got != mlReplica {
+		t.Fatalf("got %q, want regional %q", got, mlReplica)
+	}
+	if strings.Join(*heads, ",") != app || strings.Join(pol.owners, ",") != app {
+		t.Errorf("ExpectedBucketOwner: HeadBucket %v, GetBucketPolicy %v; want %s on each", *heads, pol.owners, app)
+	}
+}
+
+// A regional bucket owned by another account — even one with a policy carrying
+// the link's (guessable) Sid — is never exported: the create fails closed to
+// the primary and says why.
+func TestModelLibraryBucketForLaunch_OwnerMismatchFallsBackToPrimary(t *testing.T) {
+	const app, squatter = "123456789012", "999988887777"
+	for _, tc := range []struct{ name, headOwner, policyOwner string }{
+		{"HeadBucket refuses", squatter, squatter},
+		{"GetBucketPolicy refuses", app, squatter},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KM_MODEL_LIBRARY_BUCKET", "")
+			installOwnedRegional(t, tc.headOwner, tc.policyOwner)
+			var warn bytes.Buffer
+			got := applyModelLibraryExportForLaunch(context.Background(), linkedMLConfig(), "us-east-2", v130Target(), awssdk.Config{Region: "us-east-1"}, &warn)
+			if got != mlPrimary || os.Getenv("KM_MODEL_LIBRARY_BUCKET") != mlPrimary {
+				t.Fatalf("got %q env %q, want primary %q", got, os.Getenv("KM_MODEL_LIBRARY_BUCKET"), mlPrimary)
+			}
+			msg := warn.String()
+			if !strings.Contains(msg, mlReplica) || !strings.Contains(msg, "falling back") {
+				t.Errorf("warning = %q", msg)
+			}
+			if tc.headOwner == squatter && !strings.Contains(msg, "not owned by the application account "+app) {
+				t.Errorf("warning does not name the ownership failure: %q", msg)
+			}
+		})
 	}
 }

@@ -331,7 +331,11 @@ func grantRegionalModelLibrary(ctx context.Context, cfg *config.Config, region, 
 			api = cl
 		}
 		sid := modelLibraryGrantSid(cfg.GetResourcePrefix(), name)
-		if err := UpsertArtifactsReadGrant(ctx, api, bucket, sid, link.BoxRoleARN); err != nil {
+		if err := UpsertOwnedReadGrant(ctx, api, bucket, modelLibraryBucketOwner(cfg), sid, link.BoxRoleARN); err != nil {
+			if isS3AccessDenied(err) {
+				return fmt.Errorf("granting link %s read access to %s: the bucket is not owned by the application account %s, or access is denied: %w",
+					name, bucket, modelLibraryBucketOwner(cfg), err)
+			}
 			return fmt.Errorf("granting link %s read access to %s: %w", name, bucket, err)
 		}
 		fmt.Fprintf(out, "link %s: granted read access to %s\n", name, bucket)

@@ -16,13 +16,13 @@ type regionHead struct {
 }
 
 func (h regionHead) HeadBucket(_ context.Context, in *s3.HeadBucketInput, _ ...func(*s3.Options)) (*s3.HeadBucketOutput, error) {
-	*h.seen = append(*h.seen, h.region+":"+awssdk.ToString(in.Bucket))
+	*h.seen = append(*h.seen, h.region+":"+awssdk.ToString(in.Bucket)+"@"+awssdk.ToString(in.ExpectedBucketOwner))
 	return &s3.HeadBucketOutput{}, h.errs[h.region]
 }
 
 // SetModelLibraryHeadForTest makes every model-library HeadBucket answer
 // errByRegion[client region] (absent = the bucket exists) and returns the
-// "region:bucket" pairs checked. Restored on cleanup.
+// "region:bucket@expected-owner" triples checked. Restored on cleanup.
 func SetModelLibraryHeadForTest(t *testing.T, errByRegion map[string]error) *[]string {
 	t.Helper()
 	orig := newModelLibraryHeader

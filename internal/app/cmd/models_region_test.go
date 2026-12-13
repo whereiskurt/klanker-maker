@@ -38,9 +38,11 @@ func (f *fakeModelsRegionRunner) Apply(_ context.Context, dir string) error {
 type fakeRegionPolicyS3 struct {
 	region   string
 	policies map[string]string // bucket -> policy JSON
+	owners   []string          // ExpectedBucketOwner of every call
 }
 
 func (f *fakeRegionPolicyS3) GetBucketPolicy(_ context.Context, in *s3.GetBucketPolicyInput, _ ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
+	f.owners = append(f.owners, awssdk.ToString(in.ExpectedBucketOwner))
 	p, ok := f.policies[awssdk.ToString(in.Bucket)]
 	if !ok {
 		return nil, &smithy.GenericAPIError{Code: "NoSuchBucketPolicy"}
@@ -49,6 +51,7 @@ func (f *fakeRegionPolicyS3) GetBucketPolicy(_ context.Context, in *s3.GetBucket
 }
 
 func (f *fakeRegionPolicyS3) PutBucketPolicy(_ context.Context, in *s3.PutBucketPolicyInput, _ ...func(*s3.Options)) (*s3.PutBucketPolicyOutput, error) {
+	f.owners = append(f.owners, awssdk.ToString(in.ExpectedBucketOwner))
 	f.policies[awssdk.ToString(in.Bucket)] = awssdk.ToString(in.Policy)
 	return &s3.PutBucketPolicyOutput{}, nil
 }
@@ -199,6 +202,15 @@ func TestRunModelsRegionAdd_GrantsOnlyV13LinksInRegion(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "km models sync --region us-east-2") {
 		t.Errorf("missing next step:\n%s", out)
+	}
+	// Every policy call names the application account as the bucket's owner.
+	if len(pol.owners) == 0 {
+		t.Fatal("no bucket-policy call recorded")
+	}
+	for _, o := range pol.owners {
+		if o != "111122223333" {
+			t.Errorf("ExpectedBucketOwner = %q, want 111122223333", o)
+		}
 	}
 }
 

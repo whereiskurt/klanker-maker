@@ -114,7 +114,15 @@ func isS3NoSuchBucketPolicy(err error) bool {
 // treating "no policy attached" as an empty (but valid) document rather than
 // an error — the read half of the read-modify-write.
 func getArtifactsPolicyDocument(ctx context.Context, api ArtifactsPolicyS3API, bucket string) (*artifactsPolicyDocument, error) {
-	out, err := api.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: awssdk.String(bucket)})
+	return getOwnedPolicyDocument(ctx, api, bucket, "")
+}
+
+// getOwnedPolicyDocument is getArtifactsPolicyDocument with the request
+// carrying ExpectedBucketOwner when owner is set, so S3 refuses (403
+// AccessDenied) to answer for a bucket another account owns. See
+// modelLibraryBucketOwner for why the regional library buckets need it.
+func getOwnedPolicyDocument(ctx context.Context, api ArtifactsPolicyS3API, bucket, owner string) (*artifactsPolicyDocument, error) {
+	out, err := api.GetBucketPolicy(ctx, &s3.GetBucketPolicyInput{Bucket: awssdk.String(bucket), ExpectedBucketOwner: optString(owner)})
 	if err != nil {
 		if isS3NoSuchBucketPolicy(err) {
 			return &artifactsPolicyDocument{Version: "2012-10-17"}, nil
@@ -135,14 +143,15 @@ func getArtifactsPolicyDocument(ctx context.Context, api ArtifactsPolicyS3API, b
 }
 
 // putArtifactsPolicyDocument is the write half of the read-modify-write.
-func putArtifactsPolicyDocument(ctx context.Context, api ArtifactsPolicyS3API, bucket string, doc *artifactsPolicyDocument) error {
+func putArtifactsPolicyDocument(ctx context.Context, api ArtifactsPolicyS3API, bucket, owner string, doc *artifactsPolicyDocument) error {
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return fmt.Errorf("marshaling bucket policy for %s: %w", bucket, err)
 	}
 	if _, err := api.PutBucketPolicy(ctx, &s3.PutBucketPolicyInput{
-		Bucket: awssdk.String(bucket),
-		Policy: awssdk.String(string(data)),
+		Bucket:              awssdk.String(bucket),
+		Policy:              awssdk.String(string(data)),
+		ExpectedBucketOwner: optString(owner),
 	}); err != nil {
 		return fmt.Errorf("put bucket policy for %s: %w", bucket, err)
 	}
@@ -173,7 +182,14 @@ func dropStatementsBySid(stmts []artifactsPolicyStatement, sid string) (filtered
 // (T-126-36, asserted by the test suite against this statement's Action
 // list, not against source text).
 func UpsertArtifactsReadGrant(ctx context.Context, api ArtifactsPolicyS3API, bucket, sid, principalARN string) error {
-	doc, err := getArtifactsPolicyDocument(ctx, api, bucket)
+	return UpsertOwnedReadGrant(ctx, api, bucket, "", sid, principalARN)
+}
+
+// UpsertOwnedReadGrant is UpsertArtifactsReadGrant with every bucket-policy
+// call carrying ExpectedBucketOwner = owner ("" = unchecked). A bucket owned by
+// any other account fails the call (403) instead of receiving the grant.
+func UpsertOwnedReadGrant(ctx context.Context, api ArtifactsPolicyS3API, bucket, owner, sid, principalARN string) error {
+	doc, err := getOwnedPolicyDocument(ctx, api, bucket, owner)
 	if err != nil {
 		return err
 	}
@@ -187,7 +203,7 @@ func UpsertArtifactsReadGrant(ctx context.Context, api ArtifactsPolicyS3API, buc
 		Action:    []string{"s3:GetObject", "s3:ListBucket"},
 		Resource:  []string{bucketARN, bucketARN + "/*"},
 	})
-	return putArtifactsPolicyDocument(ctx, api, bucket, doc)
+	return putArtifactsPolicyDocument(ctx, api, bucket, owner, doc)
 }
 
 // RemoveArtifactsReadGrant drops the statement carrying sid, preserving every
@@ -196,7 +212,13 @@ func UpsertArtifactsReadGrant(ctx context.Context, api ArtifactsPolicyS3API, buc
 // When removing the grant empties the policy entirely, the policy is deleted
 // outright — PutBucketPolicy rejects an empty Statement array.
 func RemoveArtifactsReadGrant(ctx context.Context, api ArtifactsPolicyS3API, bucket, sid string) error {
-	doc, err := getArtifactsPolicyDocument(ctx, api, bucket)
+	return RemoveOwnedReadGrant(ctx, api, bucket, "", sid)
+}
+
+// RemoveOwnedReadGrant is RemoveArtifactsReadGrant with every bucket-policy call
+// carrying ExpectedBucketOwner = owner ("" = unchecked).
+func RemoveOwnedReadGrant(ctx context.Context, api ArtifactsPolicyS3API, bucket, owner, sid string) error {
+	doc, err := getOwnedPolicyDocument(ctx, api, bucket, owner)
 	if err != nil {
 		return err
 	}
@@ -205,13 +227,13 @@ func RemoveArtifactsReadGrant(ctx context.Context, api ArtifactsPolicyS3API, buc
 		return nil
 	}
 	if len(filtered) == 0 {
-		if _, err := api.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: awssdk.String(bucket)}); err != nil {
+		if _, err := api.DeleteBucketPolicy(ctx, &s3.DeleteBucketPolicyInput{Bucket: awssdk.String(bucket), ExpectedBucketOwner: optString(owner)}); err != nil {
 			return fmt.Errorf("delete now-empty bucket policy for %s: %w", bucket, err)
 		}
 		return nil
 	}
 	doc.Statement = filtered
-	return putArtifactsPolicyDocument(ctx, api, bucket, doc)
+	return putArtifactsPolicyDocument(ctx, api, bucket, owner, doc)
 }
 
 // ======================== External-id secure parameter ==========================
@@ -928,16 +950,22 @@ func grantLinkRegionalModelLibrary(ctx context.Context, cfg *config.Config, home
 		fmt.Fprintf(out, "[warn] could not check the regional model library %s; no grant written there (re-run km account register %s)\n", bucket, name)
 		return nil
 	}
-	if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket)}); err != nil {
+	owner := modelLibraryBucketOwner(cfg)
+	if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket), ExpectedBucketOwner: optString(owner)}); err != nil {
 		if isS3BucketNotFound(err) {
 			fmt.Fprintf(out, "Regional model library %s (%s) does not exist yet; km models region add %s creates it and grants this link\n", bucket, region, region)
+			return nil
+		}
+		if isS3AccessDenied(err) {
+			fmt.Fprintf(out, "[warn] regional model library %s is not owned by the application account %s (or access is denied); "+
+				"no grant written there — investigate the bucket before using it\n", bucket, owner)
 			return nil
 		}
 		fmt.Fprintf(out, "[warn] regional model library %s is not reachable (%v); no grant written there (re-run km account register %s)\n", bucket, err, name)
 		return nil
 	}
 	sid := modelLibraryGrantSid(cfg.GetResourcePrefix(), name)
-	if err := UpsertArtifactsReadGrant(ctx, regionalModelLibraryPolicyClient(homeAWSCfg, region), bucket, sid, boxRoleARN); err != nil {
+	if err := UpsertOwnedReadGrant(ctx, regionalModelLibraryPolicyClient(homeAWSCfg, region), bucket, owner, sid, boxRoleARN); err != nil {
 		return fmt.Errorf("granting regional model library read access on %s: %w", bucket, err)
 	}
 	fmt.Fprintf(out, "Granted link %s read access to the regional model library %s\n", name, bucket)
@@ -954,11 +982,49 @@ func revokeLinkRegionalModelLibrary(ctx context.Context, cfg *config.Config, hom
 		return nil
 	}
 	sid := modelLibraryGrantSid(cfg.GetResourcePrefix(), name)
-	if err := RemoveArtifactsReadGrant(ctx, regionalModelLibraryPolicyClient(homeAWSCfg, region), bucket, sid); err != nil {
+	owner := modelLibraryBucketOwner(cfg)
+	if err := RemoveOwnedReadGrant(ctx, regionalModelLibraryPolicyClient(homeAWSCfg, region), bucket, owner, sid); err != nil {
 		if isS3BucketNotFound(err) {
 			return nil
+		}
+		if isS3AccessDenied(err) {
+			return fmt.Errorf("regional model library %s is not owned by the application account %s (or access is denied); "+
+				"km never granted this link there, so nothing to remove — investigate the bucket: %w", bucket, owner, err)
 		}
 		return fmt.Errorf("removing regional model library grant on %s: %w", bucket, err)
 	}
 	return nil
+}
+
+// modelLibraryBucketOwner is the account every model-library bucket must
+// belong to: the install's application account. A regional bucket's name
+// ({prefix}-models-{account}-{label}) is predictable, and the link box role
+// names its ARN from enrollment, before the bucket necessarily exists. Anyone
+// who created that name first, with a public policy carrying the guessable
+// grant Sid, would pass a plain HeadBucket and a Sid check, and a linked box
+// would load their weights. Every call against a regional bucket therefore
+// carries ExpectedBucketOwner, and S3 answers 403 for a bucket owned elsewhere.
+func modelLibraryBucketOwner(cfg *config.Config) string {
+	return cfg.ApplicationAccountID
+}
+
+// optString is awssdk.String(s), or nil for "" (an unset optional field).
+func optString(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return awssdk.String(s)
+}
+
+// isS3AccessDenied reports a 403 — which is what S3 returns when a request's
+// ExpectedBucketOwner does not own the bucket.
+func isS3AccessDenied(err error) bool {
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "AccessDenied", "Forbidden", "403":
+			return true
+		}
+	}
+	return false
 }

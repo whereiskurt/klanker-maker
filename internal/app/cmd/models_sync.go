@@ -45,10 +45,18 @@ func regionalStoresFor(ctx context.Context, cfg *config.Config, regions []string
 		if !ok {
 			return nil, nil, fmt.Errorf("%s: the S3 client cannot check bucket %s", r, bucket)
 		}
-		if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket)}); err != nil {
+		// ExpectedBucketOwner: the regional name is predictable, so a bucket
+		// another account created under it must be neither written to nor
+		// read from (modelLibraryBucketOwner). S3 answers such a bucket 403.
+		owner := modelLibraryBucketOwner(cfg)
+		if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket), ExpectedBucketOwner: optString(owner)}); err != nil {
 			if isS3BucketNotFound(err) {
 				missing = append(missing, r)
 				continue
+			}
+			if isS3AccessDenied(err) {
+				return nil, nil, fmt.Errorf("%s: model library bucket %s is not owned by the application account %s, or access is denied; "+
+					"refusing to use it: %w", r, bucket, owner, err)
 			}
 			return nil, nil, fmt.Errorf("%s: model library bucket %s is not reachable: %w", r, bucket, err)
 		}

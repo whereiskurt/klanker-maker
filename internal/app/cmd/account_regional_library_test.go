@@ -33,9 +33,24 @@ type bucketPolicyStore struct {
 	policies map[string]string // bucket -> policy JSON
 	missing  map[string]bool   // buckets that do not exist
 	puts     *[]string         // "region:bucket"
+	owner    string            // owning account; "" = not enforced
+	owners   *[]string         // ExpectedBucketOwner of every call
+}
+
+// checkOwner records the request's ExpectedBucketOwner and, like S3, refuses
+// (403) when it does not name the bucket's owner.
+func (b bucketPolicyStore) checkOwner(expected *string) error {
+	*b.owners = append(*b.owners, aws.ToString(expected))
+	if b.owner != "" && aws.ToString(expected) != b.owner {
+		return &smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"}
+	}
+	return nil
 }
 
 func (b bucketPolicyStore) GetBucketPolicy(_ context.Context, in *s3.GetBucketPolicyInput, _ ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
+	if err := b.checkOwner(in.ExpectedBucketOwner); err != nil {
+		return nil, err
+	}
 	bucket := aws.ToString(in.Bucket)
 	if b.missing[bucket] {
 		return nil, &smithy.GenericAPIError{Code: "NoSuchBucket"}
@@ -48,6 +63,9 @@ func (b bucketPolicyStore) GetBucketPolicy(_ context.Context, in *s3.GetBucketPo
 }
 
 func (b bucketPolicyStore) PutBucketPolicy(_ context.Context, in *s3.PutBucketPolicyInput, _ ...func(*s3.Options)) (*s3.PutBucketPolicyOutput, error) {
+	if err := b.checkOwner(in.ExpectedBucketOwner); err != nil {
+		return nil, err
+	}
 	bucket := aws.ToString(in.Bucket)
 	b.policies[bucket] = aws.ToString(in.Policy)
 	*b.puts = append(*b.puts, b.region+":"+bucket)
@@ -55,6 +73,9 @@ func (b bucketPolicyStore) PutBucketPolicy(_ context.Context, in *s3.PutBucketPo
 }
 
 func (b bucketPolicyStore) DeleteBucketPolicy(_ context.Context, in *s3.DeleteBucketPolicyInput, _ ...func(*s3.Options)) (*s3.DeleteBucketPolicyOutput, error) {
+	if err := b.checkOwner(in.ExpectedBucketOwner); err != nil {
+		return nil, err
+	}
 	delete(b.policies, aws.ToString(in.Bucket))
 	return &s3.DeleteBucketPolicyOutput{}, nil
 }
@@ -62,14 +83,25 @@ func (b bucketPolicyStore) DeleteBucketPolicy(_ context.Context, in *s3.DeleteBu
 // installRegionalPolicyStore points NewArtifactsPolicyS3Client at one shared
 // store whose clients remember their region; returns the store's puts.
 func installRegionalPolicyStore(t *testing.T, policies map[string]string, missing map[string]bool) *[]string {
+	puts, _ := installOwnedRegionalPolicyStore(t, policies, missing, "")
+	return puts
+}
+
+// installOwnedRegionalPolicyStore is installRegionalPolicyStore with the
+// us-east-2 (regional) clients enforcing regionalOwner; it also returns the
+// ExpectedBucketOwner every regional call sent.
+func installOwnedRegionalPolicyStore(t *testing.T, policies map[string]string, missing map[string]bool, regionalOwner string) (*[]string, *[]string) {
 	t.Helper()
-	var puts []string
+	var puts, regionalOwners, homeOwners []string
 	orig := cmd.NewArtifactsPolicyS3Client
 	t.Cleanup(func() { cmd.NewArtifactsPolicyS3Client = orig })
 	cmd.NewArtifactsPolicyS3Client = func(c aws.Config) cmd.ArtifactsPolicyS3API {
-		return bucketPolicyStore{region: c.Region, policies: policies, missing: missing, puts: &puts}
+		if c.Region == "us-east-2" {
+			return bucketPolicyStore{region: c.Region, policies: policies, missing: missing, puts: &puts, owner: regionalOwner, owners: &regionalOwners}
+		}
+		return bucketPolicyStore{region: c.Region, policies: policies, missing: missing, puts: &puts, owners: &homeOwners}
 	}
-	return &puts
+	return &puts, &regionalOwners
 }
 
 func regionalLibraryCfg() *config.Config {
@@ -124,7 +156,7 @@ func registerEast2(t *testing.T, version string, headErrs map[string]error) (*[]
 
 func TestAccountRegister_WritesRegionalGrantWhenBucketExists(t *testing.T) {
 	puts, policies, heads, _ := registerEast2(t, "v1.3.0", nil)
-	if strings.Join(*heads, ",") != "us-east-2:"+regLibRegional {
+	if strings.Join(*heads, ",") != "us-east-2:"+regLibRegional+"@111122223333" {
 		t.Errorf("HeadBucket calls = %v, want one in us-east-2 for %s", *heads, regLibRegional)
 	}
 	var regionalPut bool
@@ -225,4 +257,103 @@ func TestAccountRm_RemovesRegionalGrant(t *testing.T) {
 // A regional bucket that was never created (or is already gone) does not stop rm.
 func TestAccountRm_ToleratesMissingRegionalBucket(t *testing.T) {
 	rmEast2(t, map[string]string{}, map[string]bool{regLibRegional: true})
+}
+
+// Every regional call made by register and rm (HeadBucket, Get/Put/Delete
+// bucket policy) names the application account as the bucket's owner.
+func TestAccountRegisterAndRm_RegionalCallsNameApplicationAccount(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AWS_REGION", "us-east-1")
+	writeEast2Fragment(t, home, "v1.3.0")
+	installAccountRegisterSeams(t, &mockArtifactsPolicyS3{}, &mockAccountSSM{}, registerHomeCaller)
+	policies := map[string]string{}
+	_, owners := installOwnedRegionalPolicyStore(t, policies, nil, "111122223333")
+	heads := cmd.SetModelLibraryHeadForTest(t, nil)
+	repoRoot := t.TempDir()
+	writeKMConfigYAML(t, repoRoot)
+	if err := cmd.RunAccountRegister(regionalLibraryCfg(), baseRegisterOpts("east2"), repoRoot, &bytes.Buffer{}); err != nil {
+		t.Fatalf("RunAccountRegister: %v", err)
+	}
+	if strings.Join(*heads, ",") != "us-east-2:"+regLibRegional+"@111122223333" {
+		t.Errorf("HeadBucket = %v, want ExpectedBucketOwner 111122223333", *heads)
+	}
+	if !strings.Contains(policies[regLibRegional], regLibSid) {
+		t.Fatalf("grant not written: %s", policies[regLibRegional])
+	}
+	n := len(*owners)
+	if n < 2 {
+		t.Fatalf("regional policy calls = %v, want a get and a put", *owners)
+	}
+
+	// rm, against the same store.
+	rmEast2WithStore(t, policies, "111122223333")
+	if strings.Contains(policies[regLibRegional], regLibSid) {
+		t.Errorf("grant not removed: %s", policies[regLibRegional])
+	}
+	for _, o := range *owners {
+		if o != "111122223333" {
+			t.Errorf("regional ExpectedBucketOwner = %q, want 111122223333 (calls %v)", o, *owners)
+		}
+	}
+}
+
+// A same-named regional bucket owned by another account gets no grant on
+// register, and rm refuses it with a clear error rather than touching it.
+func TestAccountRegisterAndRm_RegionalBucketOwnedElsewhere(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("AWS_REGION", "us-east-1")
+	writeEast2Fragment(t, home, "v1.3.0")
+	installAccountRegisterSeams(t, &mockArtifactsPolicyS3{}, &mockAccountSSM{}, registerHomeCaller)
+	policies := map[string]string{}
+	installOwnedRegionalPolicyStore(t, policies, nil, "999988887777")
+	cmd.SetModelLibraryHeadForTest(t, map[string]error{"us-east-2": &smithy.GenericAPIError{Code: "Forbidden"}})
+	repoRoot := t.TempDir()
+	writeKMConfigYAML(t, repoRoot)
+	var out bytes.Buffer
+	if err := cmd.RunAccountRegister(regionalLibraryCfg(), baseRegisterOpts("east2"), repoRoot, &out); err != nil {
+		t.Fatalf("RunAccountRegister: %v", err)
+	}
+	if _, ok := policies[regLibRegional]; ok {
+		t.Error("grant written on a bucket owned by another account")
+	}
+	if !strings.Contains(out.String(), "not owned by the application account 111122223333") {
+		t.Errorf("output does not name the ownership failure:\n%s", out.String())
+	}
+
+	err := rmEast2Err(t, map[string]string{regLibRegional: `{"Version":"2012-10-17","Statement":[]}`}, "999988887777")
+	if err == nil || !strings.Contains(err.Error(), regLibRegional) || !strings.Contains(err.Error(), "not owned by the application account") {
+		t.Errorf("rm error = %v, want an ownership error naming %s", err, regLibRegional)
+	}
+}
+
+func rmEast2WithStore(t *testing.T, policies map[string]string, regionalOwner string) {
+	t.Helper()
+	if err := rmEast2Err(t, policies, regionalOwner); err != nil {
+		t.Fatalf("RunAccountRm: %v", err)
+	}
+}
+
+// rmEast2Err runs rm for east2 against policies, keeping the policy-client
+// seam already installed when regionalOwner is "" and installing an
+// owner-enforcing one otherwise.
+func rmEast2Err(t *testing.T, policies map[string]string, regionalOwner string) error {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	origPol := cmd.NewArtifactsPolicyS3Client
+	installAccountRmSeams(t, &mockArtifactsPolicyS3{}, &mockAccountSSM{}, &mockAccountRmRunner{FailIfCalled: t},
+		&mockPurgeBucketS3{FailIfCalled: t}, &mockPurgeLockTableDynamoDB{FailIfCalled: t})
+	cmd.NewArtifactsPolicyS3Client = origPol // keep the caller's regional store
+	if regionalOwner != "" {
+		installOwnedRegionalPolicyStore(t, policies, nil, regionalOwner)
+	}
+	repoRoot := t.TempDir()
+	writeKMConfigYAML(t, repoRoot)
+	cfg := regionalLibraryCfg()
+	cfg.LaunchAccounts = map[string]config.LaunchAccountConfig{"east2": {
+		AccountID: "222233334444", Region: "us-east-2", BoxRoleARN: regLibBoxRole,
+		ExternalIDSSM: "/km/launch-accounts/east2/external-id", GPULauncherModuleVersion: "v1.3.0",
+	}}
+	return cmd.RunAccountRm(cfg, baseRmOpts("east2"), repoRoot, strings.NewReader(""), &discardWriter{})
 }

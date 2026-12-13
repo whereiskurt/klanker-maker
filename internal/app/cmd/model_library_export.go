@@ -145,6 +145,11 @@ func applyModelLibraryExportForLaunch(ctx context.Context, cfg *config.Config, r
 //     km account register <link>. A policy that cannot be read counts as no
 //     grant: the check proves access, it does not assume it.
 //
+// Every call carries ExpectedBucketOwner (the application account): the name is
+// predictable, and a bucket someone else created under it must never be
+// offered (modelLibraryBucketOwner). An owner mismatch is a 403, so it fails
+// closed to the primary like any other failure.
+//
 // A home launch needs only the first: the ec2spot grant and the service.hcl
 // input are both rendered from KM_MODEL_LIBRARY_BUCKET, i.e. this bucket.
 func regionalModelLibraryUsable(ctx context.Context, cfg *config.Config, bucket, region string, target *LaunchTarget, awsCfg awssdk.Config) string {
@@ -152,9 +157,13 @@ func regionalModelLibraryUsable(ctx context.Context, cfg *config.Config, bucket,
 	if head == nil {
 		return "could not be checked"
 	}
-	if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket)}); err != nil {
+	owner := modelLibraryBucketOwner(cfg)
+	if _, err := head.HeadBucket(ctx, &s3.HeadBucketInput{Bucket: awssdk.String(bucket), ExpectedBucketOwner: optString(owner)}); err != nil {
 		if isS3BucketNotFound(err) {
 			return fmt.Sprintf("does not exist (create it: km models region add %s)", region)
+		}
+		if isS3AccessDenied(err) {
+			return fmt.Sprintf("is not owned by the application account %s, or access is denied (%v)", owner, err)
 		}
 		return fmt.Sprintf("is not reachable (%v)", err)
 	}
@@ -163,7 +172,7 @@ func regionalModelLibraryUsable(ctx context.Context, cfg *config.Config, bucket,
 	}
 	regional := awsCfg.Copy()
 	regional.Region = region
-	doc, err := getArtifactsPolicyDocument(ctx, NewArtifactsPolicyS3Client(regional), bucket)
+	doc, err := getOwnedPolicyDocument(ctx, NewArtifactsPolicyS3Client(regional), bucket, owner)
 	if err != nil {
 		return fmt.Sprintf("policy could not be read to confirm launch account %q's grant (%v)", target.LinkName, err)
 	}
