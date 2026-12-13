@@ -1816,6 +1816,8 @@ Full runbook: `docs/desktop.md`. Skill: `klanker:desktop`.
 spec:
   runtime:
     ami: ubuntu-24.04         # Ubuntu 24.04 or 22.04 required
+                              # (GPU profiles use the slug dlami-ubuntu-24.04, resolved by km create
+                              # in the launch region to the newest Deep Learning Nvidia GPU AMI)
     desktop:
       enabled: true           # default false; opt-in (heavy install)
       mode: kiosk             # kiosk | full

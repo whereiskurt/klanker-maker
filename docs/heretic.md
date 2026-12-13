@@ -239,38 +239,76 @@ exists (a HeadBucket at create time) and, for a linked launch, the link records
 v1.2.0 or later. Otherwise the box behaves exactly as it did before the library
 (Hugging Face downloads), and `km create` prints why.
 
-**Regions.** The bucket is chosen by the launch region (the link's region for a
-linked launch, otherwise the profile's). An optional
-`model_library: { replica_regions: [us-east-2] }` in `km-config.yaml` makes a
-home box launching in a listed region read
-`{prefix}-models-{application-account}-{label}` for that region (for example
-`km-models-<account>-use2`) instead of the primary. km only selects that bucket;
-it does not create it, and replication (`infra/modules/s3-replication`) is not
-wired by km yet. The replica gets the same HeadBucket check; if it is missing
-or unreachable, `km create` warns once and falls back to the primary bucket
-(same checks), so a missing replica never costs a box the library. Only when the
-primary also fails does the box take the Hugging Face path. A linked box
-always gets the primary bucket and reads it cross-region, because its grants
-name only the primary bucket; `km create` prints an info line when it skips a
-replica for that reason. Without `replica_regions`, every launch uses the
-primary bucket. After editing `model_library.replica_regions`, run
-`km init --dry-run=false`: a remote create reads the key from the
-`km-config.yaml` that `km init` uploads, and checks a replica through the
-create-handler's grant, which that apply widens to every library bucket of the
-install. Until then, remote creates can disagree with local ones. An entry that
-is not an AWS region name (`use2`, `US-EAST-2`) is ignored, and `km create`
-warns about it.
+**Regions.** Library regions are the regions of your links plus
+`model_library.replica_regions` in `km-config.yaml` (minus the primary region).
+The bucket a box reads is chosen by the launch region (the link's region for a
+linked launch, otherwise the profile's).
 
-**`km doctor`** has three checks: bucket exists with versioning on; stale
-`incoming/` objects older than 24 hours; link grants present and read-only,
-with each link on `gpu-launcher-account` v1.2.0 or later.
+- `km models region add <region> [--dry-run=false]` creates
+  `{prefix}-models-{application-account}-{label}` (for example
+  `km-models-<account>-use2`) through a terragrunt unit kept under
+  `~/.km/model-library/<label>`, with state in the home bucket. It plans only
+  unless `--dry-run=false`. The bucket name is predictable, so every regional
+  call passes `ExpectedBucketOwner` (the application account); a bucket owned
+  by anyone else is refused.
+- `km models sync [model] [--region R] [--prune]` copies the library's current
+  revisions to every library region (or one), resumable by source ETag.
+  `--prune` deletes revisions a region holds that the primary does not.
+- `km models add` copies the commit it stored to every library region.
+  `km models use` moves the regional `current` pointer, so regions serve what
+  the primary serves. `km models rm` deletes the regional copies first.
+- **A linked box reads its region's bucket** when the link is on
+  `gpu-launcher-account` v1.3.0 or later. `km account register` writes the
+  link's grant on the regional bucket; `km account rm` revokes it. At launch
+  km uses the regional bucket only if the link is at v1.3.0 or later, the
+  bucket exists, it is owned by the application account, and its policy carries
+  the link's grant. Otherwise the box gets the primary bucket (cross-region
+  read) and `km create` warns, naming the fix (`km models region add`,
+  `km account add <link> --force`, or `km account register <link>`).
+- A home box launching in a library region reads that region's bucket; if it
+  is missing or unreachable, `km create` warns once and falls back to the
+  primary, and only when that also fails does the box take the Hugging Face
+  path. An entry in `replica_regions` that is not an AWS region name (`use2`,
+  `US-EAST-2`) is ignored and `km create` warns. After editing it, run
+  `km init --dry-run=false` so remote creates see the key.
 
-**Deploy.** `make build`, `make build-lambdas`, `km init --dry-run=false`, then
-`km account register <link>` once per link, after the bucket exists. The
-library bucket policy is written only by `km account register` (no Terraform
-module owns it, so `km init` never resets it); re-run register after
-re-enrolling a link. Existing sandboxes gain library access only when
-recreated.
+**GPU profiles are region-portable.** They use the `dlami-ubuntu-24.04` AMI
+slug, which `km create` resolves to the newest Deep Learning Base OSS Nvidia
+Driver GPU AMI (Ubuntu 24.04) in the launch region, with the launch's
+credentials (the link's assumed role for a linked launch). No per-region AMI id
+is pinned in the profile.
+
+**`km doctor`** checks: bucket exists with versioning on; stale `incoming/`
+objects older than 24 hours; link grants on the primary present and read-only
+(each link on v1.2.0 or later); and, per library region, `Model Library
+Regional Buckets` (exist, owned by the application account), `Model Library
+Regional Currency` (regional copies match the primary's current revisions;
+fix with `km models sync`), and `Model Library Regional Grants` (each link has
+its grant on its region's bucket; fix with `km account register <link>`).
+
+**Deploy.** `make build` (operator commands, doctor, register);
+`make build-lambdas` then `km init --dry-run=false` (the create-handler
+toolchain and its `s3:GetBucketPolicy` grant on `{prefix}-models-{acct}-*`);
+per link on a pre-v1.3.0 module, `km account add <link> --force` with no
+running boxes on it, then `km account register <link>`; then
+`km models region add <region> --dry-run=false` and `km models sync`; then
+`km init --dry-run=false` once more. That last `km init` matters: a remote
+`km create` decides from `toolchain/km-config.yaml`, which only a full
+`km init` uploads, so until it runs after `km account register` the
+create-handler still sees the link at its old version and a remote linked
+create reads the primary (with a warning). The library bucket policy is
+written only by `km account register` (no Terraform module owns it, so
+`km init` never resets it); re-run register after re-enrolling a link.
+Existing sandboxes gain library access only when recreated.
+
+**Expected right after the upgrade.** On an install that already has a link,
+the link's region becomes a library region as soon as the new `km` runs. Until
+`km models region add <region>` creates its bucket, `km doctor` WARNs on the
+regional checks, `km models add` and `km models use` print a regional warning,
+and a home `km create` in that region makes one extra HeadBucket and warns that
+it is reading the primary. None of this is an error: run
+`km models region add <region> --dry-run=false` (then `km models sync`), or
+ignore it if that region does not need a local copy.
 
 ## Testing an abliterated model (A/B)
 

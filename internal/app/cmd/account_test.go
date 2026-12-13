@@ -805,8 +805,8 @@ func TestAccountAdd_LinkFragment(t *testing.T) {
 	}
 	// The fragment records the gpu-launcher-account version applied, which
 	// gates the model-library export on linked launches.
-	if frag.GPULauncherModuleVersion != "v1.2.0" {
-		t.Errorf("link fragment gpu_launcher_module_version = %q, want v1.2.0", frag.GPULauncherModuleVersion)
+	if frag.GPULauncherModuleVersion != "v1.3.0" {
+		t.Errorf("link fragment gpu_launcher_module_version = %q, want v1.3.0", frag.GPULauncherModuleVersion)
 	}
 
 	// No local Terraform state anywhere.

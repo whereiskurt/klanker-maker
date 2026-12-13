@@ -487,6 +487,7 @@ inputs = {
   name_suffix                     = "{NAME_SUFFIX}"
   artifacts_bucket_arn             = "arn:aws:s3:::${get_env("KM_ARTIFACTS_BUCKET", "")}"
   model_library_bucket_arn         = "{MODEL_LIBRARY_BUCKET_ARN}"
+  model_library_regional_bucket_arn = "{MODEL_LIBRARY_REGIONAL_BUCKET_ARN}"
 }
 `
 
@@ -496,7 +497,10 @@ inputs = {
 // empty suffix its names are identical to v1.0.0, which is what lets links
 // enrolled under v1.0.0 move onto it without a rename (see linkNameSuffix).
 // v1.2.0 adds model_library_bucket_arn (read-only access to the model library).
-const gpuLauncherModuleVersion = "v1.2.0"
+// v1.3.0 adds model_library_regional_bucket_arn (the library's copy in the
+// link's own region), changing no resource address, so `--force` moves a v1.2.0
+// link onto it in place.
+const gpuLauncherModuleVersion = "v1.3.0"
 
 // gpuLauncherModuleSource is the absolute path of the pinned module.
 func gpuLauncherModuleSource(repoRoot string) (string, error) {
@@ -564,6 +568,10 @@ type AccountLinkHCLParams struct {
 	EnableBedrock               bool
 	NameSuffix                  string // see linkNameSuffix
 	ModelLibraryBucketARN       string // arn:aws:s3:::<bucket>, or "" when no library is configured
+	// ModelLibraryRegionalBucketARN is the library's copy in the link's region
+	// (arn:aws:s3:::{prefix}-models-{account}-{label}), or "" when the link's
+	// region is the primary's or no library is configured.
+	ModelLibraryRegionalBucketARN string
 }
 
 // GenerateAccountLinkHCL substitutes the {PLACEHOLDER} markers in
@@ -590,6 +598,7 @@ func GenerateAccountLinkHCL(p AccountLinkHCLParams) string {
 		"{ENABLE_BEDROCK}", strconv.FormatBool(p.EnableBedrock),
 		"{NAME_SUFFIX}", p.NameSuffix,
 		"{MODEL_LIBRARY_BUCKET_ARN}", p.ModelLibraryBucketARN,
+		"{MODEL_LIBRARY_REGIONAL_BUCKET_ARN}", p.ModelLibraryRegionalBucketARN,
 	)
 	return r.Replace(accountLinkTerragruntHCLTemplate)
 }
@@ -1013,8 +1022,9 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 			InstanceTypes: opts.InstanceTypes, ProvisionNetwork: opts.ProvisionNetwork,
 			SubnetID: opts.SubnetID, SecurityGroupID: opts.SecurityGroupID, AZCount: opts.AZCount,
 			ProvisionEFS: opts.ProvisionEFS, EnableBedrock: opts.EnableBedrock,
-			NameSuffix:            nameSuffix,
-			ModelLibraryBucketARN: modelLibraryBucketARN(cfg),
+			NameSuffix:                    nameSuffix,
+			ModelLibraryBucketARN:         modelLibraryBucketARN(cfg),
+			ModelLibraryRegionalBucketARN: modelLibraryRegionalBucketARN(cfg, opts.Region),
 		})
 		if err := os.MkdirAll(unitDir, 0o700); err != nil {
 			return fmt.Errorf("creating unit directory: %w", err)
@@ -1058,8 +1068,9 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 		InstanceTypes: opts.InstanceTypes, ProvisionNetwork: opts.ProvisionNetwork,
 		SubnetID: opts.SubnetID, SecurityGroupID: opts.SecurityGroupID, AZCount: opts.AZCount,
 		ProvisionEFS: opts.ProvisionEFS, EnableBedrock: opts.EnableBedrock,
-		NameSuffix:            nameSuffix,
-		ModelLibraryBucketARN: modelLibraryBucketARN(cfg),
+		NameSuffix:                    nameSuffix,
+		ModelLibraryBucketARN:         modelLibraryBucketARN(cfg),
+		ModelLibraryRegionalBucketARN: modelLibraryRegionalBucketARN(cfg, opts.Region),
 	})
 
 	// 8. Write the unit directory + HCL, then plan and apply.
@@ -1141,6 +1152,21 @@ func toStringSlice(v interface{}) []string {
 // the install has no model library configured.
 func modelLibraryBucketARN(cfg *config.Config) string {
 	b := cfg.GetModelLibraryBucket()
+	if b == "" {
+		return ""
+	}
+	return "arn:aws:s3:::" + b
+}
+
+// modelLibraryRegionalBucketARN is the ARN of the library's copy in region (a
+// link's region), or "" when region is the primary's or no library is
+// configured. It is rendered whether or not the bucket exists yet: the box
+// role's grant is only an identity-side permission, inert until the bucket and
+// its policy grant exist, and a create offers the regional bucket only once
+// both are present (modelLibraryBucketForLaunch). Rendering it unconditionally
+// keeps the link's policy stable as regional buckets come and go.
+func modelLibraryRegionalBucketARN(cfg *config.Config, region string) string {
+	b := cfg.GetModelLibraryRegionalBucket(region)
 	if b == "" {
 		return ""
 	}

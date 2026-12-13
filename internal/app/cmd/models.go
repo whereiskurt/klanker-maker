@@ -38,11 +38,18 @@ type modelsHF interface {
 // Seams. TestMain replaces each with an erroring stub so no test reaches AWS,
 // Hugging Face, or sops by accident; tests that need them install fakes.
 var (
-	// NewModelLibraryS3Func returns the S3 client for the model library bucket.
-	NewModelLibraryS3Func = func(ctx context.Context, cfg *config.Config) (modellib.S3API, error) {
+	// NewModelLibraryS3Func returns the S3 client for a model library bucket
+	// in region ("" = the home region, where the primary bucket lives). The
+	// region matters: S3 answers a request sent to the wrong region with a
+	// 301, and a cross-region CopyObject is sent to the DESTINATION bucket's
+	// region, so a regional store needs a client for its own region.
+	NewModelLibraryS3Func = func(ctx context.Context, cfg *config.Config, region string) (modellib.S3API, error) {
 		awsCfg, err := kmaws.LoadAWSConfig(ctx, "klanker-terraform")
 		if err != nil {
 			return nil, fmt.Errorf("load AWS config: %w", err)
+		}
+		if region != "" {
+			awsCfg.Region = region
 		}
 		return s3.NewFromConfig(awsCfg), nil
 	}
@@ -93,7 +100,7 @@ A running home-account sandbox downloads the large files into incoming/; this
 command verifies each against Hugging Face's sha256 and promotes it into
 models/. Small files go laptop to S3 directly.`,
 	}
-	c.AddCommand(newModelsAddCmd(cfg), newModelsListCmd(cfg), newModelsShowCmd(cfg), newModelsUseCmd(cfg), newModelsRmCmd(cfg))
+	c.AddCommand(newModelsAddCmd(cfg), newModelsListCmd(cfg), newModelsShowCmd(cfg), newModelsUseCmd(cfg), newModelsRmCmd(cfg), newModelsSyncCmd(cfg), newModelsRegionCmd(cfg))
 	return c
 }
 
@@ -102,7 +109,7 @@ func modelsStore(ctx context.Context, cfg *config.Config) (*modellib.Store, erro
 	if bucket == "" {
 		return nil, fmt.Errorf("the model library is not configured (no application account in km-config.yaml); run km configure, then km init --dry-run=false")
 	}
-	cl, err := NewModelLibraryS3Func(ctx, cfg)
+	cl, err := NewModelLibraryS3Func(ctx, cfg, "")
 	if err != nil {
 		return nil, err
 	}
@@ -294,6 +301,11 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 	// What the library already holds under this name: refuse a --name that
 	// another repo owns, and skip all mirroring for a commit already stored.
 	if done, err := addAgainstStored(ctx, out, store, slug, snap, o.setCurrent); err != nil || done {
+		if err == nil {
+			// Already stored: a re-run of add still completes the regional
+			// copies an earlier add could not finish.
+			syncCommitToRegions(ctx, out, cfg, store, slug, snap.Commit)
+		}
 		return err
 	}
 
@@ -424,6 +436,8 @@ func runModelsAdd(cmd *cobra.Command, cfg *config.Config, repo string, o modelsA
 		fmt.Fprintf(out, "current stays at %s. Switch with: km models use %s %s\n", cur, slug, snap.Commit)
 	}
 	fmt.Fprintf(out, "Serve it on a box: km-serve %s\n", slug)
+	// 8. Copy to the library regions. The exit status is the primary's.
+	syncCommitToRegions(ctx, out, cfg, store, slug, snap.Commit)
 	return nil
 }
 
@@ -630,6 +644,8 @@ func newModelsUseCmd(cfg *config.Config) *cobra.Command {
 				return err
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "%s: current -> %s\n", slug, args[1])
+			// Regions serve what the primary serves; a failure is a warning.
+			syncCommitToRegions(ctx, cmd.OutOrStdout(), cfg, store, slug, args[1])
 			return nil
 		},
 	}
@@ -666,6 +682,10 @@ func newModelsRmCmd(cfg *config.Config) *cobra.Command {
 					fmt.Fprintln(out, "Aborted.")
 					return nil
 				}
+			}
+			// Regions first: the primary is the source a retry copies from.
+			if err := removeFromRegions(ctx, out, cfg, slug, revision, what); err != nil {
+				return err
 			}
 			if err := store.Remove(ctx, slug, revision); err != nil {
 				return fmt.Errorf("remove %s: %w", what, err)

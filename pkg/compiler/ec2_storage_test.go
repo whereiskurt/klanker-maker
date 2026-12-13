@@ -511,3 +511,20 @@ func TestRawDLAMIAMIPassthrough(t *testing.T) {
 		t.Errorf("HCL output missing empty ami_slug %q when raw AMI is set\ngot:\n%s", wantSlugEmpty, hcl)
 	}
 }
+
+// TestCompile_UnresolvedResolvableSlugErrors pins the backstop for a slug that
+// km create resolves to a raw id in the launch region. The ec2spot module has no
+// lookup for it, so emitting it as ami_slug would fail at apply time with an
+// error naming terraform; compiling it unresolved must fail here instead.
+func TestCompile_UnresolvedResolvableSlugErrors(t *testing.T) {
+	p := minimalEC2StorageProfile()
+	p.Spec.Runtime.AMI = "dlami-ubuntu-24.04"
+
+	_, err := generateEC2ServiceHCL(p, "test-sb", false, nil, minimalIAMPolicy(), "", minimalEC2StorageNetwork(), nil, nil)
+	if err == nil {
+		t.Fatal("expected an error for an unresolved dlami-ubuntu-24.04 slug")
+	}
+	if !strings.Contains(err.Error(), "resolved at km create") {
+		t.Errorf("error %q should say the slug is resolved at km create", err)
+	}
+}

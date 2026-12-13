@@ -272,9 +272,9 @@
             },
             "ami": {
               "type": "string",
-              "description": "AMI slug resolved per-region (amazon-linux-2023, ubuntu-24.04, ubuntu-22.04), or a raw AMI ID (ami-xxxxxxxx, 8-17 lowercase hex chars) for account-owned images. Raw IDs are region-scoped — must exist in spec.runtime.region. Empty or omitted defaults to amazon-linux-2023.",
+              "description": "AMI slug resolved per-region (amazon-linux-2023, ubuntu-24.04, ubuntu-22.04; dlami-ubuntu-24.04 = the newest AWS Deep Learning Base OSS Nvidia Driver GPU AMI for Ubuntu 24.04, resolved by km create in the launch region), or a raw AMI ID (ami-xxxxxxxx, 8-17 lowercase hex chars) for account-owned images. Raw IDs are region-scoped — must exist in spec.runtime.region. Empty or omitted defaults to amazon-linux-2023.",
               "oneOf": [
-                { "enum": ["amazon-linux-2023", "ubuntu-24.04", "ubuntu-22.04", ""] },
+                { "enum": ["amazon-linux-2023", "ubuntu-24.04", "ubuntu-22.04", "dlami-ubuntu-24.04", ""] },
                 { "pattern": "^ami-[0-9a-f]{8,17}$" }
               ]
             },
