@@ -796,6 +796,10 @@ type IAMSpec struct {
 	// bedrock-mantle) for the on-box Bifrost gateway WITHOUT useBedrock's agent
 	// env injection. Decoupled from spec.execution.useBedrock. Default nil/false.
 	AllowBedrock *bool `yaml:"allowBedrock,omitempty"`
+	// AssumeRoleArns lists IAM roles in OTHER accounts the sandbox role may assume
+	// (sts:AssumeRole on exactly these ARNs, ec2spot v1.12.0). The target role's trust
+	// policy must name this sandbox role too; both halves or neither. Default none.
+	AssumeRoleArns []string `yaml:"assumeRoleArns,omitempty"`
 }
 
 // SidecarsSpec defines the sidecar processes that run alongside the sandbox.

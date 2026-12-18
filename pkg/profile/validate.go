@@ -672,6 +672,7 @@ func ValidateSemantic(p *SandboxProfile) []ValidationError {
 	// sandbox role's ssm:GetParameter grant, so the prefix-relative rule is a
 	// security guard — see pkg/profile/secretpath.go.
 	errs = append(errs, ValidateSecretPaths(p.Spec.IAM.AllowedSecretPaths)...)
+	errs = append(errs, ValidateAssumeRoleArns(p.Spec.IAM.AssumeRoleArns)...)
 
 	// Phase 126: spec.runtime.launchAccount and spec.network.privateSubnet are
 	// mutually exclusive — a linked cross-account launch has no NAT-gateway

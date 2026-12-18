@@ -572,6 +572,11 @@
             "allowBedrock": {
               "type": "boolean",
               "description": "Grant the sandbox role Bedrock IAM (InvokeModel + bedrock-mantle) for the Bifrost gateway without useBedrock's agent-env injection. Default false."
+            },
+            "assumeRoleArns": {
+              "type": "array",
+              "items": { "type": "string" },
+              "description": "IAM role ARNs in other accounts the sandbox role may assume (sts:AssumeRole), each an exact arn:aws:iam::<account>:role/<name> with no wildcard; the target role's trust policy must name this sandbox role too (ec2spot v1.12.0). Default none."
             }
           }
         },

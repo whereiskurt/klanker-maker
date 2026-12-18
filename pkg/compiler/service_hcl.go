@@ -151,6 +151,12 @@ const ec2ServiceHCLTemplate = `locals {
       max_session_duration = {{ .IAMPolicy.MaxSessionDuration }}
       allowed_regions      = [{{ joinStrings .IAMPolicy.AllowedRegions }}]
     }
+{{- if .IAMPolicy.AssumeRoleArns }}
+
+    # spec.iam.assumeRoleArns: sts:AssumeRole on exactly these roles in other accounts
+    # (ec2spot v1.12.0). Emitted only when listed, so a profile without it is unchanged.
+    assume_role_arns = [{{ joinStrings .IAMPolicy.AssumeRoleArns }}]
+{{- end }}
 {{- if .ModelLibraryBucket }}
     # v1.11.0 — model library: read + incoming/* write (no delete). Emitted only
     # when KM_MODEL_LIBRARY_BUCKET is set, so a dormant service.hcl is unchanged.

@@ -46,6 +46,7 @@ PROFILES=(
   profiles/github.yaml
   profiles/h1.yaml
   profiles/spot.yaml
+  profiles/dc35-k8build.yaml
   profiles/private-subnet.yaml  # Phase 125
   profiles/deny-layered.yaml    # egress deny lists
   profiles/wiz-demo.yaml        # Wiz Runtime Sensor demo (base/security/wiz)

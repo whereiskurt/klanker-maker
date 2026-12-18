@@ -1,0 +1,109 @@
+apiVersion: klankermaker.ai/v1alpha2
+kind: SandboxProfile
+metadata:
+  name: dc35-k8build
+  labels:
+    tier: development
+    tool: dc35-rebuild
+  prefix: dc35
+
+# The operator box for defcon.run.35 (docs/operator-box.md in that repo): a klanker that
+# checks the repository out and runs `scripts/rebuild.sh dev1a|dev1b|prod1a|prod1b`, the
+# wizard that builds dc35's clusters from an empty account. It is the seat for the hours when
+# no cluster exists, so it holds what the laptop held: a checkout that can push, and the
+# admin role in dc35's account. It is not the dc35 workspace, which cannot build the
+# cluster it runs in.
+#
+# dc35 lives in account 427284555693, not this install's application account, so the box
+# ASSUMES a role there rather than carrying one: spec.iam.assumeRoleArns below grants the
+# sandbox role sts:AssumeRole on dc35-operator-box, which that repo's
+# `scripts/operator-role.sh ensure <this sandbox role's ARN>` created with a trust on this
+# role. Both halves or neither. On the box, ~/.aws/config names it (written by init below)
+# and DC35_CREDENTIALS=assume-role tells dc35's env.sh to skip SSO.
+#
+# Pushes: sourceAccess lists the repo, so the GitHub App's brokered token drives git and gh
+# through the credential helper, and the wizard's commit pauses (manifests, SOPS files, the
+# keys directory, the overlay fact) can push from the box. No deploy key.
+#
+# The cosign private half is NOT shipped here. The wizard's workstation stage generates a
+# fresh pair on the box and the public half is committed before the AMI bake, which is the
+# rotation dc35 wanted anyway; a bundle under profiles/secrets/ could carry an existing key if
+# that ever changes.
+
+extends:
+  - base/os/debian
+  - base/network/safenetwork
+  - base/userinit
+  - base/platform
+
+spec:
+  lifecycle:
+    # dev1a from nothing reads ~200-270 min, dev1b another ~90; the AMI bake and the edge
+    # apply are hour-long stages nothing on the box types during. Idle equal to the TTL, the
+    # dc35-mesh lesson: a box driven by long unattended applies is idle by the killer's
+    # measure, and a 3h idle setting once destroyed a rig with two days of TTL left.
+    ttl: "12h"
+    idleTimeout: "12h"
+    teardownPolicy: destroy
+
+  runtime:
+    substrate: ec2
+    # x86: the AMI slugs are amd64-only. dc35's own images are arm64 layers appended with
+    # crane, which is arch-agnostic, and build-image.sh refuses a native dependency a
+    # cross-platform npm install cannot produce; the AMI itself is baked remotely by Packer.
+    # An xlarge is plenty: the box waits on AWS APIs and runs four Terraform providers.
+    instanceType: m7i.xlarge
+    # us-east-1: where this install is initialised. dc35's regions are reached through the
+    # assumed role, whose calls the sandbox role's region deny never sees.
+    region: us-east-1
+    spot: false
+    hibernation: false
+    # The seed mirrors ~15 GB of charts and images and the provider cache is ~1 GB a version.
+    rootVolumeSize: 100
+
+  execution:
+    shell: /bin/bash
+    workingDir: /workspace
+    useBedrock: true
+    privileged: false
+    initCommandsAppend:
+      # One script, fetched and run, rather than the tool list as init lines: on these boxes
+      # init has failed before the first package and left a box that said ready with nothing
+      # on it. The script is idempotent; re-running it in the box is the fix for anything
+      # missing. It also writes /etc/profile.d/dc35-operator.sh (DC35_CREDENTIALS=assume-role).
+      - "curl -sfL --retry 3 https://raw.githubusercontent.com/whereiskurt/defcon.run.35/main/scripts/lib/provision-operator-box.sh -o /tmp/provision-operator-box.sh && bash /tmp/provision-operator-box.sh"
+      # The role in dc35's account, through the instance's own credentials. credential_source,
+      # not source_profile: this profile sets no secrets bundle, so the sandbox user's SDK chain
+      # is the instance metadata with nothing in front of it.
+      - "install -d -m 0700 -o sandbox -g sandbox /home/sandbox/.aws && printf '[profile dc35-operator]\\nrole_arn = arn:aws:iam::427284555693:role/dc35-operator-box\\ncredential_source = Ec2InstanceMetadata\\nregion = ca-central-1\\nrole_session_name = dc35-k8build\\nduration_seconds = 43200\\n' >> /home/sandbox/.aws/config && chown sandbox:sandbox /home/sandbox/.aws/config && chmod 0600 /home/sandbox/.aws/config"
+      - "echo 'export AWS_PROFILE=dc35-operator' > /etc/profile.d/dc35-profile.sh"
+      - "su - sandbox -c 'git clone https://github.com/whereiskurt/defcon.run.35 /workspace/defcon.run.35 && cd /workspace/defcon.run.35 && git config user.name \"dc35 operator box\" && git config user.email \"whereiskurt@gmail.com\"'"
+      - "su - sandbox -c 'cd /workspace/defcon.run.35 && AWS_PROFILE=dc35-operator aws sts get-caller-identity --query Arn --output text || echo \"dc35-operator-box not assumable yet: run scripts/operator-role.sh ensure <this sandbox role ARN> from a laptop\"'"
+
+  sourceAccess:
+    mode: allowlist
+    github:
+      allowedRepos:
+        - whereiskurt/defcon.run.35
+      allowedRefs:
+        - "*"
+
+  network:
+    enforcement: proxy
+    egress:
+      allowedDNSSuffixes:
+        - "*"
+      allowedHosts:
+        - "*"
+
+  iam:
+    allowedRegions:
+      - us-east-1
+    assumeRoleArns:
+      - arn:aws:iam::427284555693:role/dc35-operator-box
+
+  budget:
+    compute:
+      maxSpendUSD: 15.00
+    ai:
+      maxSpendUSD: 25.00

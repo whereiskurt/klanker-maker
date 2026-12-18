@@ -57,9 +57,13 @@ func compileIAMPolicy(p *profile.SandboxProfile) *IAMSessionPolicy {
 	regions := make([]string, len(p.Spec.IAM.AllowedRegions))
 	copy(regions, p.Spec.IAM.AllowedRegions)
 
+	arns := make([]string, len(p.Spec.IAM.AssumeRoleArns))
+	copy(arns, p.Spec.IAM.AssumeRoleArns)
+
 	return &IAMSessionPolicy{
 		MaxSessionDuration: maxDuration,
 		AllowedRegions:     regions,
+		AssumeRoleArns:     arns,
 	}
 }
 

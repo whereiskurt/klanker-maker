@@ -26,7 +26,7 @@ type modelLibraryPolicyStatement struct {
 // on bucket/*; this pins the exact Action/Resource pairing.
 func renderModelLibraryPolicy(t *testing.T, bucket string) []modelLibraryPolicyStatement {
 	t.Helper()
-	const path = "../../infra/modules/ec2spot/v1.11.0/main.tf"
+	const path = "../../infra/modules/ec2spot/v1.12.0/main.tf"
 	src, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

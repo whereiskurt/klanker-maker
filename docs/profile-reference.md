@@ -1341,6 +1341,37 @@ spec:
       - us-west-2
 ```
 
+### `spec.iam.assumeRoleArns`
+
+| Property   | Value                          |
+|------------|--------------------------------|
+| YAML path  | `spec.iam.assumeRoleArns`      |
+| Type       | list of strings                |
+| Required   | No                             |
+| Default    | -- (none)                      |
+| Validation | each an exact `arn:aws:iam::<12 digits>:role/<name>`; no wildcards; no duplicates |
+
+IAM roles in **other** accounts the sandbox role may assume. Compiled into one
+`sts:AssumeRole` grant on exactly these ARNs (ec2spot v1.12.0); a profile that lists none
+is byte-identical to one compiled before the field existed. IAM needs both halves: the
+target role's trust policy must name this sandbox role
+(`{resource_prefix}-ec2spot-ssm-{sandbox_id}-{region_label}`, or the account root with an
+`aws:PrincipalArn` condition on that pattern) too. The region deny already exempts `sts`,
+and the SCP keeps `sts:AssumeRole` for the IMDS fence's own self-assume, so nothing else
+changes. The first consumer is `profiles/dc35-k8build.yaml`, whose box builds dc35's
+clusters in dc35's own account through `dc35-operator-box`.
+
+```yaml
+spec:
+  iam:
+    assumeRoleArns:
+      - arn:aws:iam::427284555693:role/dc35-operator-box
+```
+
+On the box, name the role in `~/.aws/config` with `credential_source = Ec2InstanceMetadata`
+(or `source_profile = default` when the profile carries a secrets bundle, since that puts
+`km-creds` in front of the metadata service) and export `AWS_PROFILE`.
+
 ### `spec.iam.allowedSecretPaths`
 
 | Property   | Value                          |

@@ -69,6 +69,9 @@ type IAMSessionPolicy struct {
 	MaxSessionDuration int
 	// AllowedRegions restricts API calls to these AWS regions. Empty means no region restriction.
 	AllowedRegions []string
+	// AssumeRoleArns are the roles in other accounts the sandbox role may assume
+	// (spec.iam.assumeRoleArns, ec2spot v1.12.0). Empty emits nothing.
+	AssumeRoleArns []string
 }
 
 // Compile translates a SandboxProfile into CompiledArtifacts.
