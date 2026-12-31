@@ -118,13 +118,14 @@ km_setup_swap() {
   local reserve_mb=4096 size_mb ram_mb used_mb avail_mb blocks hf rest
 
   # A baked AMI carries the source box's swapfile: old memory pages, maybe the
-  # wrong size. Always start from a new file.
+  # wrong size. Always remove it, also when this profile wants no swap.
   swapoff "$f" 2>/dev/null || true
   rm -f "$f"
   if grep -q "^$f " "$fstab" 2>/dev/null; then
     rest=$(grep -v "^$f " "$fstab" || true)
     printf '%s\n' "$rest" > "$fstab"
   fi
+  [ "$want_mb" -gt 0 ] || return 0
 
   # The hibernation agent needs its own RAM-sized file on this volume. Hold back
   # whatever part of it is not allocated yet.

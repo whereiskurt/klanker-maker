@@ -1660,6 +1660,8 @@ spec:
 - With an explicit `rootVolumeSize`, or a raw `ami-…` ID, the volume is not resized. The boot
   script keeps 4 GB free, plus room for the RAM image when `hibernation: true`. It shrinks
   swap to the whole GB that fits, or skips it, and logs a `WARNING`.
+- A hibernating profile with no `rootVolumeSize` usually ends up without swap, because the RAM
+  image takes the space. Set `rootVolumeSize` on those.
 - `km validate` rejects a `swapSize` you wrote that cannot fit the `rootVolumeSize` you wrote.
 
 **Check a box** with `km shell <id>`, then `swapon --show`. The boot messages are in
@@ -1668,7 +1670,7 @@ spec:
 **Secrets.** Swapped memory reaches the disk, and the root volume is encrypted only on
 hibernating profiles. `km-secretsd` runs with `MemorySwapMax=0`, so the broker's own memory is
 never swapped, but an agent process holding a secret can be. Set `swapSize: 0` if that matters.
-A box launched from a baked AMI replaces the inherited swapfile, but the AMI's snapshot still
+A box launched from a baked AMI deletes the inherited swapfile (also with `swapSize: 0`), but the AMI's snapshot still
 contains the source box's.
 
 **Deploy:** `make build` → `make build-lambdas` → `km init --dry-run=false`. Existing sandboxes

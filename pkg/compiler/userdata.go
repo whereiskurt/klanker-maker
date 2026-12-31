@@ -150,7 +150,6 @@ km_ensure_awscli() {
   hash -r 2>/dev/null || true
 }
 km_ensure_awscli
-{{- if .SwapSizeGB }}
 
 # ============================================================
 # 0.5. Swapfile (spec.runtime.swapSize; default 4 GB, 0 = none)
@@ -163,13 +162,14 @@ km_setup_swap() {
   local reserve_mb=4096 size_mb ram_mb used_mb avail_mb blocks hf rest
 
   # A baked AMI carries the source box's swapfile: old memory pages, maybe the
-  # wrong size. Always start from a new file.
+  # wrong size. Always remove it, also when this profile wants no swap.
   swapoff "$f" 2>/dev/null || true
   rm -f "$f"
   if grep -q "^$f " "$fstab" 2>/dev/null; then
     rest=$(grep -v "^$f " "$fstab" || true)
     printf '%s\n' "$rest" > "$fstab"
   fi
+  [ "$want_mb" -gt 0 ] || return 0
 
   # The hibernation agent needs its own RAM-sized file on this volume. Hold back
   # whatever part of it is not allocated yet.
@@ -212,7 +212,6 @@ km_setup_swap() {
   echo "[km-bootstrap] Swap enabled: ${size_mb} MB at $f"
 }
 km_setup_swap {{ .SwapSizeGB }} {{ .Hibernation }} || echo "[km-bootstrap] WARNING: swap setup failed; continuing without swap"
-{{- end }}
 
 # ============================================================
 # 1. SSM Agent: install and start
@@ -6563,7 +6562,7 @@ type userDataParams struct {
 	// an EBS volume's block-device-mapping letter to its Nitro NVMe node. Only
 	// referenced when AdditionalVolumeMounts is non-empty.
 	EbsnvmeIDScript string
-	// SwapSizeGB is the swapfile size; 0 renders no swap block.
+	// SwapSizeGB is the swapfile size; 0 only removes one inherited from a baked AMI.
 	SwapSizeGB int
 	// Hibernation makes the swap block leave room for the hibernation image.
 	Hibernation bool

@@ -54,8 +54,9 @@ func TestUserdataSwapRendering(t *testing.T) {
 	if out := render(swapPtr(16), true); !strings.Contains(out, "\nkm_setup_swap 16 true ||") {
 		t.Error("explicit swapSize and hibernation must reach the script")
 	}
-	if out := render(swapPtr(0), false); strings.Contains(out, "km_setup_swap") {
-		t.Error("swapSize: 0 must render no swap block")
+	// Still called for 0: a baked AMI may carry the source box's swapfile.
+	if out := render(swapPtr(0), false); !strings.Contains(out, "\nkm_setup_swap 0 false ||") {
+		t.Error("swapSize: 0 must still run the cleanup")
 	}
 }
 
@@ -88,6 +89,7 @@ func TestUserdataSwapBehaviour(t *testing.T) {
 		{"skips a nearly full root", "4", "false", "4500", "", "WARNING: no swap", false},
 		{"skips when free space is under the reserve", "4", "false", "1000", "", "WARNING: no swap", false},
 		{"hibernation holds back RAM", "4", "true", "13500", "", "reduced from 4096 MB to 1024 MB", true},
+		{"zero removes an inherited swapfile", "0", "false", "10000", "", "", false},
 		{"falls back to dd", "4", "false", "10000", "fallocate() { return 1; }", "Swap enabled: 4096 MB", true},
 		{"failure is reported, not fatal", "4", "false", "10000", "mkswap() { return 1; }", "WARNING: setup failed", false},
 	} {
