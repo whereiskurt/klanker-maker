@@ -140,10 +140,11 @@ func TestRootVolumeSizeInHCL(t *testing.T) {
 	}
 }
 
-// TestRootVolumeSizeZeroInHCL verifies that rootVolumeSize=0 generates HCL with root_volume_size_gb = 0.
+// TestRootVolumeSizeZeroInHCL verifies that rootVolumeSize=0 without swap generates HCL with root_volume_size_gb = 0.
 func TestRootVolumeSizeZeroInHCL(t *testing.T) {
 	p := minimalEC2StorageProfile()
-	// RootVolumeSize defaults to 0
+	// RootVolumeSize defaults to 0; default swap would grow it (see swap_test.go).
+	p.Spec.Runtime.SwapSize = swapPtr(0)
 
 	hcl, err := generateEC2ServiceHCL(p, "test-sb", false, nil, minimalIAMPolicy(), "", minimalEC2StorageNetwork(), nil, nil)
 	if err != nil {

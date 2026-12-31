@@ -204,7 +204,13 @@
             "rootVolumeSize": {
               "type": "integer",
               "minimum": 0,
-              "description": "Root EBS volume size in GB. 0 or omitted uses AMI default."
+              "description": "Root EBS volume size in GB. 0 or omitted uses the AMI default, plus swapSize on the stock slug AMIs."
+            },
+            "swapSize": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1024,
+              "description": "Swapfile size in GB on the root volume (EC2 only). Omitted = 4. 0 = no swap. Shrunk or skipped at boot when the root volume is too small to hold it."
             },
             "additionalVolume": {
               "type": "object",

@@ -230,8 +230,10 @@ read role ARNs from each link's record, never from a naming pattern.
 **Model library (v1.2.0).** `gpu-launcher-account` v1.2.0 adds a read-only
 grant on the home model-library bucket, so boxes in a link can load models
 from the library (`docs/heretic.md` § Model library). An existing link picks
-it up with `km account add <link> ... --force`, then `km account register <link>`;
-re-register after every `km init`.
+it up with `km account add <link> ... --force --dry-run=false`, then
+`km account register <link>`. `--force` does not reuse the recorded settings: repeat every
+flag from enrolment. Without `--provision-network` the apply removes the link's network, and
+without `--external-id` it mints a new id, which breaks the link until `register` runs.
 
 **A link may sit in a different region from the install.** The sandbox
 template's provider uses the link's region (`service.hcl` `region_full`, resolved
@@ -514,22 +516,9 @@ Get this right — deploy-surface mistakes are this project's single most common
 `km init` apply in this phase — `km init` itself is driven by the operator binary, so a
 stale binary silently skips whatever it doesn't yet know to emit.
 
-**Ordering constraint — re-run `km account register` after every `km init`.** The
-launch-account read grant on the home artifacts bucket is added *imperatively* by
-`km account register`, but that bucket's policy is owned *declaratively* by
-`infra/modules/ses/v2.0.0` (whose own comment notes only one `aws_s3_bucket_policy` can
-exist per bucket). Any `km init` therefore reconciles the policy and **erases the grant**,
-after which a cross-account box cannot read its profile or sidecars from the home bucket at
-boot. `km doctor`'s "Launch Account Artifacts Grant" check catches it, and re-running
-`km account register <name>` restores it idempotently. The durable fix is to move the grant
-into that policy document; until then the correct sequence is always:
-
-```bash
-km init --dry-run=false
-km account register <name> --from-fragment ~/.km/account-links/<name>.link.yaml
-km doctor 2>&1 | grep "Launch Account"     # expect all four green
-km create ... --launch-account <name>
-```
+**`km init` keeps the artifacts-bucket grant.** `infra/modules/ses/v2.0.0` writes one read
+statement per entry in `launch_accounts`, so `km account register` does not need repeating after
+`km init`. `km doctor`'s "Launch Account Artifacts Grant" check confirms it.
 
 **Regional model library (`gpu-launcher-account` v1.3.0).** v1.3.0 lets a link's boxes
 read the model library bucket in the link's region. Upgrading a link: with no running
