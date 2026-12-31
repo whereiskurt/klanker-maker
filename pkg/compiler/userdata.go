@@ -152,6 +152,68 @@ km_ensure_awscli() {
 km_ensure_awscli
 
 # ============================================================
+# 0.5. Swapfile (spec.runtime.swapSize; default 4 GB, 0 = none)
+# ============================================================
+# Before any package install, so a small instance has it from the start.
+# KM_SWAPFILE and KM_FSTAB are test seams only.
+km_setup_swap() {
+  local want_mb=$(( $1 * 1024 )) hibernation="$2"
+  local f="${KM_SWAPFILE:-/km-swapfile}" fstab="${KM_FSTAB:-/etc/fstab}"
+  local reserve_mb=4096 size_mb ram_mb used_mb avail_mb blocks hf rest
+
+  # A baked AMI carries the source box's swapfile: old memory pages, maybe the
+  # wrong size. Always remove it, also when this profile wants no swap.
+  swapoff "$f" 2>/dev/null || true
+  rm -f "$f"
+  if grep -q "^$f " "$fstab" 2>/dev/null; then
+    rest=$(grep -v "^$f " "$fstab" || true)
+    printf '%s\n' "$rest" > "$fstab"
+  fi
+  [ "$want_mb" -gt 0 ] || return 0
+
+  # The hibernation agent needs its own RAM-sized file on this volume. Hold back
+  # whatever part of it is not allocated yet.
+  if [ "$hibernation" = "true" ]; then
+    ram_mb=$(awk '/^MemTotal:/ {print int($2 / 1024) + 1}' /proc/meminfo)
+    used_mb=0
+    for hf in /swap /swap-hibinit; do
+      [ -f "$hf" ] || continue
+      blocks=$(stat -c %b "$hf" 2>/dev/null || echo 0)
+      used_mb=$(( used_mb + blocks / 2048 ))
+    done
+    if [ "$used_mb" -lt "$ram_mb" ]; then
+      reserve_mb=$(( reserve_mb + ram_mb - used_mb ))
+    fi
+  fi
+
+  avail_mb=$(df -Pm / | awk 'NR==2 {print $4}')
+  size_mb=$want_mb
+  if [ $(( avail_mb - reserve_mb )) -lt "$size_mb" ]; then
+    size_mb=$(( (avail_mb - reserve_mb) / 1024 * 1024 ))
+  fi
+  if [ "$size_mb" -lt 1024 ]; then
+    echo "[km-bootstrap] WARNING: no swap: root volume has ${avail_mb} MB free and ${reserve_mb} MB is held back; raise spec.runtime.rootVolumeSize"
+    return 0
+  fi
+  if [ "$size_mb" -lt "$want_mb" ]; then
+    echo "[km-bootstrap] WARNING: swap reduced from ${want_mb} MB to ${size_mb} MB to fit the root volume; raise spec.runtime.rootVolumeSize"
+  fi
+
+  # Mode 0600 from creation: swap holds other processes' memory.
+  if ! ( umask 077 && fallocate -l "${size_mb}M" "$f" && mkswap "$f" >/dev/null && swapon "$f" ); then
+    # Not every filesystem accepts a preallocated swapfile; write a real one.
+    rm -f "$f"
+    if ! ( umask 077 && dd if=/dev/zero of="$f" bs=1M count="$size_mb" 2>/dev/null && mkswap "$f" >/dev/null && swapon "$f" ); then
+      rm -f "$f"
+      return 1
+    fi
+  fi
+  echo "$f none swap sw,nofail 0 0" >> "$fstab"
+  echo "[km-bootstrap] Swap enabled: ${size_mb} MB at $f"
+}
+km_setup_swap {{ .SwapSizeGB }} {{ .Hibernation }} || echo "[km-bootstrap] WARNING: swap setup failed; continuing without swap"
+
+# ============================================================
 # 1. SSM Agent: install and start
 # ============================================================
 if command -v yum >/dev/null 2>&1 || command -v dnf >/dev/null 2>&1; then
@@ -1306,6 +1368,8 @@ Environment=KM_ARTIFACTS_BUCKET={{ .KMArtifactsBucket }}
 # taking the km-audit-log sidecar's audit-pipe FIFO with it.
 ExecStartPre=/bin/mkdir -p /run/km
 ExecStart=/opt/km/bin/km-secretsd serve
+# Decrypted values must not reach the swapfile.
+MemorySwapMax=0
 # The socket must be reachable by the sandbox user and by nobody else.
 ExecStartPost=/bin/sh -c 'for i in $(seq 1 50); do [ -S /run/km/secrets.sock ] && break; sleep 0.1; done; chgrp sandbox /run/km/secrets.sock && chmod 0660 /run/km/secrets.sock'
 Restart=always
@@ -6498,6 +6562,10 @@ type userDataParams struct {
 	// an EBS volume's block-device-mapping letter to its Nitro NVMe node. Only
 	// referenced when AdditionalVolumeMounts is non-empty.
 	EbsnvmeIDScript string
+	// SwapSizeGB is the swapfile size; 0 only removes one inherited from a baked AMI.
+	SwapSizeGB int
+	// Hibernation makes the swap block leave room for the hibernation image.
+	Hibernation bool
 	// EFS shared filesystem mount (Phase 43)
 	// EFSFilesystemID is non-empty when the profile has mountEFS:true AND EFS is initialized.
 	EFSFilesystemID string
@@ -7153,6 +7221,8 @@ func generateUserData(p *profile.SandboxProfile, sandboxID string, secretPaths [
 		ResourcePrefix:     resourcePrefix,
 		SsmPrefix:          ssmPrefix,
 		EbsnvmeIDScript:    ebsnvmeIDScript,
+		SwapSizeGB:         p.Spec.Runtime.SwapSizeGB(),
+		Hibernation:        p.Spec.Runtime.Hibernation,
 		SecretPaths:        secretPaths,
 		HasGitHub:          p.Spec.SourceAccess.GitHub != nil && len(p.Spec.SourceAccess.GitHub.AllowedRepos) > 0,
 		HasAllowedRefs:     joinAllowedRefs(p) != "",

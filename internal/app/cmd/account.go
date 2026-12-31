@@ -851,7 +851,7 @@ func newAccountAddCmd(cfg *config.Config) *cobra.Command {
 	cmd.Flags().StringArrayVar(&opts.TrustPrincipalPatterns, "trust-principal-pattern", nil, "ArnLike glob pattern to trust (repeatable; escape hatch for a non-derivable principal)")
 	cmd.Flags().StringVar(&opts.AWSProfile, "aws-profile", "", "AWS profile for the TARGET account's admin credentials (required)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", true, "render + validate only; set --dry-run=false to apply")
-	cmd.Flags().BoolVar(&opts.Force, "force", false, "re-apply the module against an already-enrolled link (picks up launcher/box policy changes; leaves external id, role ARNs and network untouched)")
+	cmd.Flags().BoolVar(&opts.Force, "force", false, "re-apply the module against an already-enrolled link (picks up launcher/box policy changes; does NOT reuse recorded settings: repeat every enrolment flag, including --external-id and --provision-network)")
 	cmd.Flags().StringVar(&opts.StateBucketOverride, "state-bucket", "", "override the derived link-state S3 bucket name")
 	cmd.Flags().StringVar(&opts.LockTableOverride, "lock-table", "", "override the derived link-lock DynamoDB table name")
 	return cmd
@@ -918,8 +918,9 @@ func RunAccountAdd(cfg *config.Config, opts AccountAddOpts, repoRoot string, out
 	// tear the link down and rebuild it, or hand-edit IAM in the target account.
 	//
 	// Re-applying is a normal terraform apply against the link's own state: it
-	// converges the footprint and leaves the external id, role ARNs and network
-	// untouched.
+	// converges the footprint on THIS run's flags. Nothing recorded is reused: an
+	// omitted --external-id mints a new one, and an omitted --provision-network
+	// removes the link's network.
 	recordedLauncherARN := ""
 	if link, ok := cfg.GetLaunchAccount(opts.Name); ok {
 		recordedLauncherARN = link.LauncherRoleARN

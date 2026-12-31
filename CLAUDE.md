@@ -8,6 +8,12 @@ Policy-driven sandbox platform. See `.planning/PROJECT.md` for details.
 
 Multi-instance support: km supports multiple installs in a single AWS account via the `resource_prefix` knob in `km-config.yaml` (default `km`). `km configure` prompts for `resource_prefix` and `email_subdomain` (one-time choices propagated to terragrunt via `KM_RESOURCE_PREFIX` / `KM_EMAIL_SUBDOMAIN`). See `OPERATOR-GUIDE.md` § Multi-instance support and the `klanker:init` skill.
 
+**Default swap — `spec.runtime.swapSize` (2026-12-31):**
+- **Every EC2 sandbox gets a 4 GB `/km-swapfile`** (`profile.DefaultSwapSizeGB`); before this no profile had any. `*int`: omitted = 4, `0` = none. Read it through `RuntimeSpec.SwapSizeGB()`.
+- **It must never cost a box its disk.** An unset `rootVolumeSize` on a stock slug AMI grows from 8 GB by the swap size (`effectiveRootVolumeSizeGB`); raw AMIs and explicit sizes are not resized (unknown size; EC2 rejects a root smaller than the snapshot). At boot `km_setup_swap` holds back 4 GB, plus the not-yet-allocated RAM image when hibernating, and shrinks or skips with a WARNING. A new stock slug needs adding to `effectiveRootVolumeSizeGB`.
+- The swapfile is recreated on every first boot (a baked AMI carries the source's). `km-secretsd` has `MemorySwapMax=0`.
+- **Deploy = `make build` → `make build-lambdas` → `km init --dry-run=false`**; existing boxes on recreate. See `OPERATOR-GUIDE.md` § Swap.
+
 **The SCP is rendered from km-config.yaml — `km bootstrap --scp-only`, `scp/v3.0.0` (2026-11-09):**
 - **`pkg/scp` is the ONE definition of `{prefix}-sandbox-containment`.** `infra/modules/scp/v3.0.0` deploys the rendered JSON verbatim from `KM_SCP_POLICY_JSON` (the live unit's `get_env` has no default, so an unset value fails the run); `km bootstrap --scp`, the apply, and `km doctor` "SCP content" all use it. v2.0.0 authored the policy in HCL while the Go preview authored it again, and they had drifted. Inputs: `resource_prefix`, `accounts.application`, `region`, and the optional `scp: {trusted_roles, trusted_iam_roles, trusted_ssm_roles, extra_regions}` (merge-list entry `scp`). **An exemption added in the console is removed by the next apply** — the live SCP carried a hand-added `kmv-github-deploy` IAM exemption; it now lives in `scp.trusted_iam_roles`.
 - **`km bootstrap --scp-only [--plan | --dry-run=false]`** acts on the SCP alone; `--plan` prints a statement diff against the live policy (read through `{prefix}-org-admin`) then runs terragrunt plan behind the destroy-class gate. `km bootstrap --plan` with no subflow now plans the SCP (it fell through to dry-run text), and `--all --plan`'s subflow 1 plans the SCP (it planned SES twice). Runs as application-account SSO (`klanker-terraform`); the provider assumes `{prefix}-org-admin`. Retroactive: effective for every principal at once, no recreate.
@@ -2085,6 +2091,7 @@ this. Same deploy surface; existing sandboxes keep the gap until recreate.
 
 | You want to… | Look at |
 |---|---|
+| Give a sandbox more, less or no swap — `spec.runtime.swapSize`, the 4 GB default, root volume growth, why swap was shrunk or skipped | `OPERATOR-GUIDE.md` § Swap |
 | Regenerate the sandbox-containment SCP from km-config.yaml and apply it retroactively — `scp:` block, `km bootstrap --scp-only --plan`, why console edits are reverted, the sandbox-role trust-pattern guard, credentials it runs under | `OPERATOR-GUIDE.md` § Regenerating the SCP from km-config.yaml |
 | Let a klanker read a channel's past — glob routes (`#inc_*`), `history:` (`query`/`mirror`/`backfill`/`retention`), `slack.history_rate`, the mirror's posture (membership is the permission, PITR off, TTL lag), `km-slack history`, `km slack history purge`, the manifest reinstall | `docs/slack-notifications.md` § Channel history |
 | Map named Slack channels to specific klankers — `slack.routes`, name resolution from the bot's channels, the allow-list fall-back, `mention_only`, the SSM table + hash, `km init --slack` | `docs/slack-notifications.md` § Channel routes |

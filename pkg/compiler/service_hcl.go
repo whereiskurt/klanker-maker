@@ -976,7 +976,7 @@ func generateEC2ServiceHCL(p *profile.SandboxProfile, sandboxID string, useSpot 
 		WarningThreshold: warningThreshold,
 		CreatedAt:        time.Now().UTC().Format(time.RFC3339),
 		// EC2 storage and AMI fields (Phase 33 / 33.1)
-		RootVolumeSizeGB:   p.Spec.Runtime.RootVolumeSize,
+		RootVolumeSizeGB:   effectiveRootVolumeSizeGB(p),
 		HibernationEnabled: p.Spec.Runtime.Hibernation,
 		AMISlug: func() string {
 			// Phase 33.1: empty when raw ID is provided (Terraform branches on this)
