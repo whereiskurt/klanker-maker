@@ -337,6 +337,28 @@ func ValidateSemantic(p *SandboxProfile) []ValidationError {
 		}
 	}
 
+	// Rule: an explicit swapSize must fit an explicit rootVolumeSize, beside the
+	// RAM image when hibernating. The default is not checked: the bootstrap
+	// shrinks or skips it, but a number the operator wrote should not be dropped
+	// silently. Borderline sizes still pass here and are shrunk at boot.
+	if swap, root := p.Spec.Runtime.SwapSize, p.Spec.Runtime.RootVolumeSize; swap != nil && *swap > 0 && root > 0 {
+		need, why := *swap, ""
+		if p.Spec.Runtime.Hibernation {
+			if ramGiB, ok := instanceRAMGiB(p.Spec.Runtime.InstanceType); ok {
+				need += ramGiB
+				why = fmt.Sprintf(" plus the %d GiB hibernation image", ramGiB)
+			}
+		}
+		if need >= root {
+			errs = append(errs, ValidationError{
+				Path: "spec.runtime.swapSize",
+				Message: fmt.Sprintf(
+					"swapSize=%d GB%s does not fit on rootVolumeSize=%d GB. Lower swapSize or increase rootVolumeSize to at least %d GB",
+					*swap, why, root, need+8),
+			})
+		}
+	}
+
 	// Rule 5: eBPF enforcement is EC2-only in Phase 40 — warn when requested on non-EC2 substrates
 	if enforcement == "ebpf" || enforcement == "both" {
 		switch substrate {

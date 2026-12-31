@@ -397,15 +397,36 @@ spec:
 | YAML path  | `spec.runtime.rootVolumeSize`  |
 | Type       | integer                        |
 | Required   | No                             |
-| Default    | 0 (AMI default, typically 8 GB)|
+| Default    | 0 (AMI default, plus swap)     |
 | Validation | Must be >= 0                   |
 
-Root EBS volume size in GB. When 0 or omitted, the AMI default size is used.
+Root EBS volume size in GB. When 0 or omitted, a stock slug AMI (`amazon-linux-2023`,
+`ubuntu-24.04`, `ubuntu-22.04`) gets its 8 GB default plus `swapSize`, so 12 GB with default
+swap. A raw AMI ID gets the AMI's own size.
 
 ```yaml
 spec:
   runtime:
     rootVolumeSize: 30
+```
+
+### `spec.runtime.swapSize`
+
+| Property   | Value                          |
+|------------|--------------------------------|
+| YAML path  | `spec.runtime.swapSize`        |
+| Type       | integer                        |
+| Required   | No                             |
+| Default    | 4                              |
+| Validation | 0 to 1024; an explicit value must fit an explicit `rootVolumeSize`; EC2 only |
+
+Size in GB of the swapfile (`/km-swapfile`) on the root volume. `0` means no swap. See
+`OPERATOR-GUIDE.md` § Swap for what happens when the root volume is too small.
+
+```yaml
+spec:
+  runtime:
+    swapSize: 16
 ```
 
 ### `spec.runtime.additionalVolume`

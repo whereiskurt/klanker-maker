@@ -1642,6 +1642,38 @@ and reference it from a profile via `spec.secrets.sopsFile`.
 provisioned, and will WARN on orphan sibling aliases (expected when a sibling
 install is present on the same account).
 
+## Swap
+
+Every EC2 sandbox gets a 4 GB swapfile, `/km-swapfile`, before its first package install.
+`spec.runtime.swapSize` changes it:
+
+```yaml
+spec:
+  runtime:
+    swapSize: 16   # GB; omit for 4, 0 for none
+```
+
+**Disk.** Swap lives on the root volume.
+
+- With no `rootVolumeSize` on a stock AMI (AL2023, Ubuntu), the root volume grows from 8 GB by
+  the swap size: 12 GB by default.
+- With an explicit `rootVolumeSize`, or a raw `ami-…` ID, the volume is not resized. The boot
+  script keeps 4 GB free, plus room for the RAM image when `hibernation: true`. It shrinks
+  swap to the whole GB that fits, or skips it, and logs a `WARNING`.
+- `km validate` rejects a `swapSize` you wrote that cannot fit the `rootVolumeSize` you wrote.
+
+**Check a box** with `km shell <id>`, then `swapon --show`. The boot messages are in
+`/var/log/cloud-init-output.log` (`grep -i swap`).
+
+**Secrets.** Swapped memory reaches the disk, and the root volume is encrypted only on
+hibernating profiles. `km-secretsd` runs with `MemorySwapMax=0`, so the broker's own memory is
+never swapped, but an agent process holding a secret can be. Set `swapSize: 0` if that matters.
+A box launched from a baked AMI replaces the inherited swapfile, but the AMI's snapshot still
+contains the source box's.
+
+**Deploy:** `make build` → `make build-lambdas` → `km init --dry-run=false`. Existing sandboxes
+get swap on `km destroy && km create`.
+
 ## 9. additionalSnapshots — snapshot-backed EBS volumes
 
 `spec.runtime.additionalSnapshots` materialises fresh EBS volumes from existing snapshots at

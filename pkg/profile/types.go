@@ -501,6 +501,18 @@ type AdditionalSnapshotSpec struct {
 	Size int `yaml:"size,omitempty" json:"size,omitempty"`
 }
 
+// DefaultSwapSizeGB is the swapfile size of a profile that omits spec.runtime.swapSize.
+const DefaultSwapSizeGB = 4
+
+// SwapSizeGB returns the requested swapfile size in GB: the profile's own value
+// (0 = no swap), or DefaultSwapSizeGB when it is omitted.
+func (r RuntimeSpec) SwapSizeGB() int {
+	if r.SwapSize == nil {
+		return DefaultSwapSizeGB
+	}
+	return *r.SwapSize
+}
+
 // RuntimeSpec controls the compute substrate and instance configuration.
 type RuntimeSpec struct {
 	// Substrate is the compute backend: ec2 or ecs.
@@ -513,6 +525,10 @@ type RuntimeSpec struct {
 	Region string `yaml:"region"`
 	// RootVolumeSize is the root EBS volume size in GB. 0 or omitted uses the AMI default.
 	RootVolumeSize int `yaml:"rootVolumeSize,omitempty" json:"rootVolumeSize,omitempty"`
+	// SwapSize is the size in GB of the swapfile created on the root volume at boot (EC2 only).
+	// A pointer because 0 means "no swap" while omitted means DefaultSwapSizeGB.
+	// Read it through SwapSizeGB.
+	SwapSize *int `yaml:"swapSize,omitempty" json:"swapSize,omitempty"`
 	// AdditionalVolume defines an optional extra EBS volume to attach and auto-mount (EC2 only).
 	AdditionalVolume *AdditionalVolumeSpec `yaml:"additionalVolume,omitempty" json:"additionalVolume,omitempty"`
 	// AdditionalSnapshots defines zero or more snapshot-backed EBS volumes to attach and auto-mount (EC2 only, Phase 87).
