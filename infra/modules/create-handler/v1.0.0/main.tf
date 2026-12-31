@@ -87,6 +87,12 @@ module "km_operator_policy" {
 # install's library buckets in every region (the primary and any
 # model_library.replica_regions replica, {prefix}-models-{account}-{label}), so
 # a remote create can HeadBucket the replica its launch region selects.
+#
+# s3:GetBucketPolicy: a LINKED launch is offered its region's library bucket
+# only after km create reads that bucket's policy and finds the link's grant
+# (the box role lives in another account). Without it the read is denied and
+# the box falls back to the primary bucket — safe, but every linked box would
+# read its weights cross-region. Bucket-level, read-only.
 resource "aws_iam_role_policy" "model_library_head" {
   count = var.model_library_bucket != "" ? 1 : 0
   name  = "${var.resource_prefix}-create-handler-model-library"
@@ -98,7 +104,7 @@ resource "aws_iam_role_policy" "model_library_head" {
       {
         Sid      = "ModelLibraryHeadBucket"
         Effect   = "Allow"
-        Action   = ["s3:ListBucket"]
+        Action   = ["s3:ListBucket", "s3:GetBucketPolicy"]
         Resource = "arn:aws:s3:::${var.resource_prefix}-models-${data.aws_caller_identity.current.account_id}-*"
       }
     ]

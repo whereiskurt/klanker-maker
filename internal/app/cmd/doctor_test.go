@@ -668,6 +668,8 @@ func (c *testConfig) GetCapacityTableName() string                             {
 func (c *testConfig) GetNATGatewayEnabled() bool                               { return false }
 func (c *testConfig) GetLaunchAccounts() map[string]appcfg.LaunchAccountConfig { return nil }
 func (c *testConfig) GetModelLibraryBucket() string                            { return "" }
+func (c *testConfig) GetModelLibraryRegions() []string { return nil }
+func (c *testConfig) GetModelLibraryRegionalBucket(string) string { return "" }
 func (c *testConfig) GetWebhooks() appcfg.WebhooksConfig                       { return appcfg.WebhooksConfig{} }
 func (c *testConfig) GetWizOutpost() *wizoutpost.Settings                      { return c.wiz }
 
@@ -1028,6 +1030,8 @@ func (c *testDoctorConfig) GetCapacityTableName() string                        
 func (c *testDoctorConfig) GetNATGatewayEnabled() bool                               { return false }
 func (c *testDoctorConfig) GetLaunchAccounts() map[string]appcfg.LaunchAccountConfig { return nil }
 func (c *testDoctorConfig) GetModelLibraryBucket() string                            { return "" }
+func (c *testDoctorConfig) GetModelLibraryRegions() []string { return nil }
+func (c *testDoctorConfig) GetModelLibraryRegionalBucket(string) string { return "" }
 func (c *testDoctorConfig) GetWebhooks() appcfg.WebhooksConfig                       { return appcfg.WebhooksConfig{} }
 func (c *testDoctorConfig) GetWizOutpost() *wizoutpost.Settings                      { return c.wiz }
 

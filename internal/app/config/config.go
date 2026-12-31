@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -2035,9 +2036,11 @@ func (c *Config) GetModelLibraryBucket() string {
 
 // ModelLibraryConfig is the km-config.yaml model_library: block.
 type ModelLibraryConfig struct {
-	// ReplicaRegions lists regions that hold a replica of the model library
-	// bucket ({prefix}-models-{account}-{label(region)}). km only SELECTS a
-	// replica for a launch in that region; it does not create or replicate it.
+	// ReplicaRegions lists extra regions, beyond the regions of the launch
+	// links, that hold a regional copy of the model library bucket
+	// ({prefix}-models-{account}-{label(region)}). Together with the link
+	// regions they form ModelLibraryRegions(): the set km creates regional
+	// buckets for and selects from when launching in that region.
 	ReplicaRegions []string `mapstructure:"replica_regions" yaml:"replica_regions,omitempty"`
 }
 
@@ -2062,23 +2065,69 @@ func (c *Config) ModelLibraryReplicaRegionWarnings() []string {
 	return out
 }
 
+// ModelLibraryRegions returns the non-primary regions that hold a regional
+// copy of the model library: the region of every launch link
+// (launch_accounts) united with the well-formed model_library.replica_regions
+// entries, minus the primary region, sorted and deduplicated. A link's region
+// is included on its own because a box launched through that link can only
+// reach a bucket in its own region cheaply; replica_regions covers regions
+// with no link. nil when the application account is unset or nothing applies,
+// so an install with neither feature behaves exactly as before.
+func (c *Config) ModelLibraryRegions() []string {
+	if c == nil || c.ApplicationAccountID == "" {
+		return nil
+	}
+	primary := c.GetRegionLabel()
+	seen := map[string]bool{}
+	var out []string
+	add := func(r string) {
+		r = strings.TrimSpace(r)
+		if r == "" || regionLabelOf(r) == primary || seen[r] {
+			return
+		}
+		seen[r] = true
+		out = append(out, r)
+	}
+	for _, la := range c.LaunchAccounts {
+		add(la.Region)
+	}
+	for _, r := range c.ModelLibrary.ReplicaRegions {
+		if awsRegionPattern.MatchString(r) {
+			add(r)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// GetModelLibraryRegionalBucket returns the name of the regional model-library
+// bucket for region ("{prefix}-models-{account}-{label(region)}"), or "" when
+// the application account is unset or region is empty or the primary region
+// (the primary bucket is GetModelLibraryBucket). It does not check that region
+// is in ModelLibraryRegions; it only names the bucket.
+func (c *Config) GetModelLibraryRegionalBucket(region string) string {
+	region = strings.TrimSpace(region)
+	if c == nil || c.ApplicationAccountID == "" || region == "" || regionLabelOf(region) == c.GetRegionLabel() {
+		return ""
+	}
+	return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, regionLabelOf(region))
+}
+
 // GetModelLibraryBucketForRegion returns the model-library bucket a box
-// launching in region should read: the replica bucket when region is listed in
-// model_library.replica_regions (and is not the primary region), else the
-// primary bucket (GetModelLibraryBucket). "" when the application account is
-// unset. With no replica_regions it always equals GetModelLibraryBucket().
+// launching in region should read: the regional bucket when region is in
+// ModelLibraryRegions() (a launch-link region or a replica_regions entry, and
+// not the primary), else the primary bucket (GetModelLibraryBucket). "" when
+// the application account is unset. With no links and no replica_regions it
+// always equals GetModelLibraryBucket().
 func (c *Config) GetModelLibraryBucketForRegion(region string) string {
 	primary := c.GetModelLibraryBucket()
 	if primary == "" {
 		return ""
 	}
 	region = strings.TrimSpace(region)
-	if region == "" || regionLabelOf(region) == c.GetRegionLabel() {
-		return primary
-	}
-	for _, r := range c.ModelLibrary.ReplicaRegions {
-		if r == region && awsRegionPattern.MatchString(r) {
-			return fmt.Sprintf("%s-models-%s-%s", c.GetResourcePrefix(), c.ApplicationAccountID, regionLabelOf(region))
+	for _, r := range c.ModelLibraryRegions() {
+		if r == region {
+			return c.GetModelLibraryRegionalBucket(region)
 		}
 	}
 	return primary

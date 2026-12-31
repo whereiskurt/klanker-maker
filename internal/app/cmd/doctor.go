@@ -311,6 +311,10 @@ type DoctorConfigProvider interface {
 	GetLaunchAccounts() map[string]appcfg.LaunchAccountConfig
 	// GetModelLibraryBucket returns the model-library bucket; "" = not configured.
 	GetModelLibraryBucket() string
+	// GetModelLibraryRegions lists the regions that hold a regional copy of
+	// the model library; GetModelLibraryRegionalBucket names that region's bucket.
+	GetModelLibraryRegions() []string
+	GetModelLibraryRegionalBucket(region string) string
 	// GetWebhooks returns the Phase 127 webhooks: generic ingress bridge
 	// config. Zero-value (nil Sources) when webhooks: is absent from
 	// km-config.yaml (dormant).
@@ -409,6 +413,12 @@ func (a *appConfigAdapter) GetLaunchAccounts() map[string]appcfg.LaunchAccountCo
 	return a.cfg.GetLaunchAccounts()
 }
 func (a *appConfigAdapter) GetModelLibraryBucket() string { return a.cfg.GetModelLibraryBucket() }
+func (a *appConfigAdapter) GetModelLibraryRegions() []string {
+	return a.cfg.ModelLibraryRegions()
+}
+func (a *appConfigAdapter) GetModelLibraryRegionalBucket(region string) string {
+	return a.cfg.GetModelLibraryRegionalBucket(region)
+}
 func (a *appConfigAdapter) GetWebhooks() appcfg.WebhooksConfig {
 	return a.cfg.Webhooks
 }
@@ -748,6 +758,9 @@ type DoctorDeps struct {
 	LaunchAccountArtifactsPolicyClient ArtifactsPolicyS3API
 	// ModelLibraryS3Client backs the model-library checks (read-only). Nil skips.
 	ModelLibraryS3Client ModelLibraryS3API
+	// ModelLibraryRegionalS3Factory builds a per-region S3 client for the
+	// regional model-library checks (read-only). Nil skips them.
+	ModelLibraryRegionalS3Factory ModelLibraryRegionalS3Factory
 }
 
 // =============================================================================
@@ -5129,6 +5142,29 @@ func buildChecks(cfg DoctorConfigProvider, deps *DoctorDeps) []func(context.Cont
 		return checkModelLibraryLinkGrants(ctx, launchAccounts, modelLibS3, modelLibBucket, launchAccountPrefix)
 	})
 
+	// Regional model-library checks: SKIP with zero AWS calls when the install
+	// has no launch-link region and no replica_regions.
+	regionalPrimary, _ := modelLibS3.(ModelLibraryRegionalS3API)
+	regionalEnv := modelLibraryRegionalEnv{
+		Regions:       cfg.GetModelLibraryRegions(),
+		BucketFor:     cfg.GetModelLibraryRegionalBucket,
+		Owner:         cfg.GetApplicationAccountID(),
+		PrimaryBucket: modelLibBucket,
+		Primary:       regionalPrimary,
+		Factory:       deps.ModelLibraryRegionalS3Factory,
+		Links:         launchAccounts,
+		Prefix:        launchAccountPrefix,
+	}
+	checks = append(checks, func(ctx context.Context) CheckResult {
+		return checkModelLibraryRegionalBuckets(ctx, regionalEnv)
+	})
+	checks = append(checks, func(ctx context.Context) CheckResult {
+		return checkModelLibraryRegionalCurrency(ctx, regionalEnv)
+	})
+	checks = append(checks, func(ctx context.Context) CheckResult {
+		return checkModelLibraryRegionalGrants(ctx, regionalEnv)
+	})
+
 	return checks
 }
 
@@ -5553,6 +5589,12 @@ func initRealDepsWithExisting(ctx context.Context, cfg DoctorConfigProvider, dep
 	}
 	deps.LaunchAccountArtifactsPolicyClient = NewArtifactsPolicyS3Client(awsCfg)
 	deps.ModelLibraryS3Client = s3.NewFromConfig(awsCfg)
+	modelLibBaseCfg := awsCfg
+	deps.ModelLibraryRegionalS3Factory = func(_ context.Context, region string) (ModelLibraryRegionalS3API, error) {
+		c := modelLibBaseCfg.Copy()
+		c.Region = region
+		return s3.NewFromConfig(c), nil
+	}
 
 	return deps
 }

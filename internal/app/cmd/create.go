@@ -1133,12 +1133,17 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 
 	// Step 7: Compile profile into Terragrunt/Docker artifacts.
 	// For docker substrate, compile once and dispatch immediately — no AZ retry loop needed.
-	// Docker substrate does not use EBS volumes — BDM lookup is not needed; pass nil.
+	// For every other substrate, a create-time AMI slug (dlami-ubuntu-24.04) is resolved
+	// to the launch region's image id first, and (Phase 56.1) a raw image's block device
+	// mappings are read once, before the AZ retry loop, so the compiler can pick a
+	// non-colliding device name for an additional EBS volume. Docker ignores the AMI.
+	var amiBDMDevices []string
 	{
-		artifacts, err := compiler.Compile(resolvedProfile, sandboxID, onDemand, network, nil)
+		artifacts, devices, err := resolveAMIAndCompile(ctx, awsCfg, launchTarget, region, substrate, resolvedProfile, sandboxID, onDemand, network, os.Stderr)
 		if err != nil {
-			return fmt.Errorf("failed to compile profile: %w", err)
+			return err
 		}
+		amiBDMDevices = devices
 		if substrate == "docker" {
 			return runCreateDocker(ctx, cfg, awsCfg, resolvedProfile, sandboxID, artifacts, verbose, noBedrock, aliasOverride, assignedNum)
 		}
@@ -1258,22 +1263,6 @@ func runCreate(cfg *config.Config, profilePath string, onDemand bool, noBedrock 
 					maxAttempts = 1
 				}
 			}
-		}
-	}
-
-	// Phase 56.1: BDM collision detection for additionalVolume + raw AMI combinations.
-	// Look up the AMI's block device mappings once (before the AZ retry loop) so the
-	// compiler can pick a non-colliding device name for the additional EBS volume.
-	var amiBDMDevices []string
-	if compiler.IsRawAMIID(resolvedProfile.Spec.Runtime.AMI) &&
-		(resolvedProfile.Spec.Runtime.AdditionalVolume != nil ||
-			len(resolvedProfile.Spec.Runtime.AdditionalSnapshots) > 0) {
-		ec2Client := ec2svc.NewFromConfig(awsCfg)
-		devices, lookupErr := awspkg.AMIBDMDeviceNames(ctx, ec2Client, resolvedProfile.Spec.Runtime.AMI)
-		if lookupErr != nil {
-			log.Warn().Err(lookupErr).Str("ami", resolvedProfile.Spec.Runtime.AMI).Msg("BDM lookup failed; defaulting to /dev/sdf")
-		} else {
-			amiBDMDevices = devices
 		}
 	}
 
@@ -2978,20 +2967,15 @@ func runCreateRemote(cfg *config.Config, profilePath string, onDemand bool, noBe
 		stripBedrockEnvVars(resolvedProfile)
 	}
 
-	// Phase 56.1 + Phase 87: BDM collision detection for additionalVolume / additionalSnapshots
-	// + raw AMI combinations. Snapshots-only profiles must also trigger BDM lookup so the
-	// compiler can pick non-colliding device names (RESEARCH.md Risk #4).
-	var remoteAmiBDMDevices []string
-	if compiler.IsRawAMIID(resolvedProfile.Spec.Runtime.AMI) &&
-		(resolvedProfile.Spec.Runtime.AdditionalVolume != nil ||
-			len(resolvedProfile.Spec.Runtime.AdditionalSnapshots) > 0) {
-		ec2Client := ec2svc.NewFromConfig(awsCfg)
-		devices, lookupErr := awspkg.AMIBDMDeviceNames(ctx, ec2Client, resolvedProfile.Spec.Runtime.AMI)
-		if lookupErr != nil {
-			log.Warn().Err(lookupErr).Str("ami", resolvedProfile.Spec.Runtime.AMI).Msg("BDM lookup failed; defaulting to /dev/sdf")
-		} else {
-			remoteAmiBDMDevices = devices
-		}
+	// Same launch-image step as the local path: resolve a create-time AMI slug in
+	// the launch region, then (Phase 56.1 + Phase 87) read a raw image's block
+	// device mappings when additionalVolume or additionalSnapshots need a device.
+	// The laptop compiles here too, so it must resolve before Compile; the
+	// create-handler's km create compiles again and resolves the slug itself
+	// whenever the uploaded profile still carries it (the raw-bytes upload).
+	remoteAmiBDMDevices, err := prepareLaunchAMI(ctx, awsCfg, launchTarget, region, resolvedProfile, os.Stderr)
+	if err != nil {
+		return "", fmt.Errorf("launch AMI: %w", err)
 	}
 
 	// Phase 87 — Layer 2 AWS pre-flight: validate snapshot IDs, state, region, size.

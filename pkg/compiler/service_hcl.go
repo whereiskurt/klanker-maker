@@ -12,6 +12,7 @@ import (
 	"text/template"
 	"time"
 
+	awspkg "github.com/whereiskurt/klanker-maker/pkg/aws"
 	pkggithub "github.com/whereiskurt/klanker-maker/pkg/github"
 	"github.com/whereiskurt/klanker-maker/pkg/profile"
 	"github.com/whereiskurt/klanker-maker/pkg/quota"
@@ -937,6 +938,13 @@ func validateEC2StorageFields(p *profile.SandboxProfile, useSpot bool) error {
 func generateEC2ServiceHCL(p *profile.SandboxProfile, sandboxID string, useSpot bool, sgRules []SGRule, iamPolicy *IAMSessionPolicy, userData string, network *NetworkConfig, amiBDMDeviceNames []string, secretPaths []string) (string, error) {
 	if err := validateEC2StorageFields(p, useSpot); err != nil {
 		return "", err
+	}
+	// A create-time slug (dlami-ubuntu-24.04) names an image whose id differs per
+	// region, so km create replaces it with the launch region's raw id before
+	// compiling. The ec2spot module has no lookup for it: emitted as ami_slug it
+	// would fail at apply time with an error naming terraform, not km.
+	if awspkg.IsResolvableAMISlug(p.Spec.Runtime.AMI) {
+		return "", fmt.Errorf("spec.runtime.ami %q is resolved at km create to the launch region's AMI id, but reached the compiler unresolved", p.Spec.Runtime.AMI)
 	}
 
 	tmpl, err := template.New("ec2-service-hcl").Funcs(templateFuncs).Parse(ec2ServiceHCLTemplate)

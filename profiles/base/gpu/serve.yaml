@@ -14,12 +14,11 @@ spec:
   # spec.runtime here carries ONLY ami, substrate, additionalVolume.
   # spot/hibernation/mountEFS MUST stay in the leaf (pointer-bool gap).
   runtime:
-    ami: ami-0a9d213b92dabc044   # DLAMI Ubuntu 24.04 (2026-06-26); re-resolve monthly:
-    # aws ec2 describe-images --owners amazon \
-    #   --filters "Name=name,Values=Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04)*" \
-    #             "Name=state,Values=available" \
-    #   --query "sort_by(Images, &CreationDate)[-1].ImageId" \
-    #   --region us-east-1 --output text
+    # The newest "Deep Learning Base OSS Nvidia Driver GPU AMI (Ubuntu 24.04)"
+    # (owner amazon), resolved by km create in the launch region: the home region,
+    # or a capacity link's region from the link account. A raw id pins one region
+    # and one build, so no leaf needs its own id per region.
+    ami: dlami-ubuntu-24.04
     substrate: ec2
     additionalVolume:
       size: 300

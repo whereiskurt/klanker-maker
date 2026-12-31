@@ -329,9 +329,10 @@ sops -e -i secrets/qwen.enc.yaml      # encrypt in place (matches the .sops.yaml
    ```
    Request an increase via `aws service-quotas request-service-quota-increase` if 0
    (~1–2 day turnaround; GPU asks can be gated).
-2. **DLAMI AMI** — `base/gpu/serve.yaml` pins `ami-0a9d213b92dabc044` (Deep Learning
-   Base OSS Nvidia Driver GPU AMI, Ubuntu 24.04, us-east-1). Re-resolve monthly with
-   the `describe-images` command in the fragment comment.
+2. **DLAMI AMI** — `base/gpu/serve.yaml` uses the `dlami-ubuntu-24.04` slug.
+   `km create` resolves it in the launch region (with the link's assumed role for
+   a linked launch) to the newest Deep Learning Base OSS Nvidia Driver GPU AMI
+   (Ubuntu 24.04), so no monthly re-resolve and no per-region id.
 
 ## Deploy surface
 

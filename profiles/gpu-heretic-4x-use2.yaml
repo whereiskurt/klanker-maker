@@ -27,11 +27,9 @@ metadata:
   # box: budget metering, GitHub token, Slack/GitHub inbound.
   #
   # Region, subnets and AZs come from the link, never from spec.runtime.region.
-  # Two things do NOT come from the link and are set here:
-  #   - the AMI: the DLAMI id is per region. This is the us-east-2 build of the
-  #     image base/gpu/serve pins for us-east-1 ("Deep Learning Base OSS Nvidia
-  #     Driver GPU AMI (Ubuntu 24.04) 20261204"). Re-resolve with the query in
-  #     base/gpu/serve.yaml, with --region us-east-2.
+  # The AMI comes from base/gpu/serve's dlami-ubuntu-24.04 slug, which km create
+  # resolves to the us-east-2 DLAMI through the link. One thing does NOT come
+  # from the link and is set here:
   #   - azPreference: on-demand takes one launch attempt, so this is the AZ it
   #     tries. us-east-2a and us-east-2c had capacity on 2026-12-08.
 
@@ -47,7 +45,6 @@ spec:
   # Bool zero-value trap (Phase 117 Pitfall 2): mixed-bool runtime block in the LEAF.
   runtime:
     launchAccount: mgmt-use2
-    ami: ami-05d706127ee244432
     instanceType: g6e.4xlarge
     region: us-east-2
     spot: false
