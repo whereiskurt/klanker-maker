@@ -230,8 +230,9 @@ time and prints a `promoted n/N <file> (size)` line per file.
 **Capacity links.** Linked boxes read the library through
 `gpu-launcher-account` v1.2.0, which the link records
 (`launch_accounts.<link>.gpu_launcher_module_version`). An existing link picks
-it up with `km account add <link> ... --force` followed by
-`km account register <link>`.
+it up with `km account add <link> ... --force --dry-run=false` followed by
+`km account register <link>`. Repeat every enrolment flag: `--force` does not
+reuse them (`docs/cross-account-capacity-borrowing.md`, model library).
 
 **When a box is told about the library.** `km create` exports
 `KM_MODEL_LIBRARY_BUCKET` to the box only when the box can read it: the bucket
@@ -289,7 +290,7 @@ its grant on its region's bucket; fix with `km account register <link>`).
 **Deploy.** `make build` (operator commands, doctor, register);
 `make build-lambdas` then `km init --dry-run=false` (the create-handler
 toolchain and its `s3:GetBucketPolicy` grant on `{prefix}-models-{acct}-*`);
-per link on a pre-v1.3.0 module, `km account add <link> --force` with no
+per link on a pre-v1.3.0 module, `km account add <link> <enrolment flags> --force --dry-run=false` with no
 running boxes on it, then `km account register <link>`; then
 `km models region add <region> --dry-run=false` and `km models sync`; then
 `km init --dry-run=false` once more. That last `km init` matters: a remote

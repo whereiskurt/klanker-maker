@@ -522,7 +522,7 @@ statement per entry in `launch_accounts`, so `km account register` does not need
 
 **Regional model library (`gpu-launcher-account` v1.3.0).** v1.3.0 lets a link's boxes
 read the model library bucket in the link's region. Upgrading a link: with no running
-boxes on it, `km account add <link> --force`, then `km account register <link>` (which
+boxes on it, `km account add <link> <enrolment flags> --force --dry-run=false`, then `km account register <link>` (which
 writes the link's grant on the regional bucket; `km account rm` revokes it). A linked
 launch uses the regional bucket only when the link is v1.3.0 or later, the bucket exists
 and is owned by the application account, and its policy carries the link's grant;
